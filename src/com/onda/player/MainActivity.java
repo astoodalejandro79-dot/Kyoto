@@ -731,13 +731,55 @@ public class MainActivity extends Activity {
     private IconView lyricsIcon;
     private TextView updateBanner;
     private String latestReleaseUrl = "https://github.com/astoodalejandro79-dot/Onda-Player/releases/latest";
+    private static final class RhythmDotsView extends View {
+        private final Paint dotPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private float phase = 0f;
+        private boolean beating = false;
+
+        RhythmDotsView(Context ctx) {
+            super(ctx);
+            dotPaint.setColor(Color.WHITE);
+        }
+
+        void step(boolean active) {
+            beating = active;
+            phase = active ? (phase + 0.16f) : 0f;
+            if (getVisibility() == View.VISIBLE) {
+                invalidate();
+            }
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float w = getWidth();
+            float h = getHeight();
+            if (w <= 0f || h <= 0f) return;
+            float baseR = Math.min(w / 10.5f, h * 0.24f);
+            float spacing = baseR * 3.1f;
+            float cx0 = (w * 0.5f) - spacing;
+            float cy = h * 0.5f;
+            for (int i = 0; i < 3; i++) {
+                float wave = beating ? (float) Math.sin(phase - (i * 0.95f)) : 0f;
+                float norm = (wave + 1f) * 0.5f;
+                float r = baseR * (0.76f + 0.34f * norm);
+                float dy = beating ? (-wave * baseR * 0.55f) : 0f;
+                int alpha = Math.round(115 + 140 * norm);
+                dotPaint.setAlpha(alpha);
+                canvas.drawCircle(cx0 + i * spacing, cy + dy, r, dotPaint);
+            }
+        }
+    }
+
     private static final class LyricLine {
         final int timeMs;
         final String text;
+        final boolean isBreak;
         TextView view;
-        LyricLine(int timeMs, String text) {
+        LyricLine(int timeMs, String text, boolean isBreak) {
             this.timeMs = timeMs;
             this.text = text;
+            this.isBreak = isBreak;
         }
     }
 
@@ -753,6 +795,10 @@ public class MainActivity extends Activity {
     private View lyricsProgFill;
     private FrameLayout lyricsPlayWrap;
     private IconView lyricsPlayIcon;
+    private RhythmDotsView lyricsRhythmDots;
+    private TextView lyricsSyncMinusBtn;
+    private TextView lyricsSyncPlusBtn;
+    private int currentLyricOffsetMs = 0;
     private final List<LyricLine> activeLyricLines = new ArrayList<>();
     private boolean lyricsSynced = false;
     private int lastActiveLyricIdx = -1;
@@ -791,6 +837,9 @@ public class MainActivity extends Activity {
             }
             if (miniDisc != null) {
                 miniDisc.step();
+            }
+            if (lyricsRhythmDots != null) {
+                lyricsRhythmDots.step(isPlaying);
             }
             if (sleepEndMs > 0L && System.currentTimeMillis() >= sleepEndMs) {
                 sleepEndMs = 0L;
@@ -880,7 +929,7 @@ public class MainActivity extends Activity {
     }
 
     private File lyricsFile(long trackId) {
-        File dir = new File(getFilesDir(), "lyrics_v5");
+        File dir = new File(getFilesDir(), "lyrics_v6");
         if (!dir.exists()) dir.mkdirs();
         return new File(dir, trackId + ".txt");
     }
@@ -1324,11 +1373,37 @@ public class MainActivity extends Activity {
         lyrMetaCol.addView(lyricsArtistTv);
         lyrTopBar.addView(lyrMetaCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        lyricsModeBadge = makePillBtn("Letra", 10, 5, 11);
+        lyricsSyncMinusBtn = makePillBtn("-0.5s", 7, 5, 10.5f);
+        lyricsSyncMinusBtn.setTextColor(Color.WHITE);
+        lyricsSyncMinusBtn.setBackground(pill(Color.parseColor("#22FFFFFF"), 99));
+        lyricsSyncMinusBtn.setOnClickListener(v -> adjustLyricOffset(-500));
+        lyrTopBar.addView(lyricsSyncMinusBtn);
+
+        lyricsModeBadge = makePillBtn("Letra", 9, 5, 10.5f);
         lyricsModeBadge.setTextColor(Color.WHITE);
         lyricsModeBadge.setBackground(pill(Color.parseColor("#28FFFFFF"), 99));
-        lyrTopBar.addView(lyricsModeBadge);
+        LinearLayout.LayoutParams mbLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        mbLp.setMargins(dp(4), 0, dp(4), 0);
+        lyricsModeBadge.setOnClickListener(v -> {
+            if (lyricsSynced && currentLyricOffsetMs != 0) {
+                adjustLyricOffset(-currentLyricOffsetMs);
+            }
+        });
+        lyrTopBar.addView(lyricsModeBadge, mbLp);
+
+        lyricsSyncPlusBtn = makePillBtn("+0.5s", 7, 5, 10.5f);
+        lyricsSyncPlusBtn.setTextColor(Color.WHITE);
+        lyricsSyncPlusBtn.setBackground(pill(Color.parseColor("#22FFFFFF"), 99));
+        lyricsSyncPlusBtn.setOnClickListener(v -> adjustLyricOffset(500));
+        lyrTopBar.addView(lyricsSyncPlusBtn);
         lyricsPanel.addView(lyrTopBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        lyricsRhythmDots = new RhythmDotsView(this);
+        lyricsRhythmDots.setVisibility(View.GONE);
+        LinearLayout.LayoutParams rdLp = new LinearLayout.LayoutParams(dp(74), dp(26));
+        rdLp.gravity = Gravity.START;
+        rdLp.setMargins(dp(8), dp(10), 0, dp(2));
+        lyricsPanel.addView(lyricsRhythmDots, rdLp);
 
         lyricsScroll = new ScrollView(this);
         lyricsScroll.setVerticalScrollBarEnabled(false);
@@ -2925,6 +3000,37 @@ public class MainActivity extends Activity {
         }
     }
 
+    private String lyricOffsetKey(long trackId) {
+        return "lyric_sync_offset_" + trackId;
+    }
+
+    private void updateLyricsBadgeLabel() {
+        if (lyricsModeBadge == null) return;
+        if (lyricsSynced) {
+            if (currentLyricOffsetMs == 0) {
+                lyricsModeBadge.setText("Sincronizada");
+            } else {
+                String sign = currentLyricOffsetMs > 0 ? "+" : "";
+                lyricsModeBadge.setText(String.format(Locale.US, "%s%.1fs", sign, currentLyricOffsetMs / 1000.0));
+            }
+        }
+    }
+
+    private void adjustLyricOffset(int deltaMs) {
+        if (currentTrack == null) return;
+        currentLyricOffsetMs = Math.max(-15000, Math.min(15000, currentLyricOffsetMs + deltaMs));
+        if (prefs != null) {
+            prefs.edit().putInt(lyricOffsetKey(currentTrack.id), currentLyricOffsetMs).apply();
+        }
+        updateLyricsBadgeLabel();
+        lastActiveLyricIdx = -2;
+        if (mp != null) {
+            try {
+                updateSyncedLyricsProgress(mp.getCurrentPosition(), Math.max(1, mp.getDuration()));
+            } catch (Exception ignored) {}
+        }
+    }
+
     private List<LyricLine> parseLrcLines(String rawLrc) {
         List<LyricLine> out = new ArrayList<>();
         if (rawLrc == null || rawLrc.isEmpty()) return out;
@@ -2948,14 +3054,26 @@ public class MainActivity extends Activity {
                 lastEnd = m.end();
             }
             String lyricText = row.substring(lastEnd).trim();
-            if (!stamps.isEmpty() && !lyricText.isEmpty()) {
+            if (!stamps.isEmpty()) {
                 for (int st : stamps) {
-                    out.add(new LyricLine(st, lyricText));
+                    if (lyricText.isEmpty() || "♪".equals(lyricText) || "...".equals(lyricText)) {
+                        out.add(new LyricLine(st, "•  •  •", true));
+                    } else {
+                        out.add(new LyricLine(st, lyricText, false));
+                    }
                 }
             }
         }
         java.util.Collections.sort(out, (a, b) -> Integer.compare(a.timeMs, b.timeMs));
-        return out;
+        // Trim leading/duplicate consecutive instrumental markers
+        List<LyricLine> cleaned = new ArrayList<>();
+        for (LyricLine ln : out) {
+            if (ln.isBreak && (cleaned.isEmpty() || cleaned.get(cleaned.size() - 1).isBreak)) {
+                continue;
+            }
+            cleaned.add(ln);
+        }
+        return cleaned;
     }
 
     private void renderLyricsStatus(String message) {
@@ -2963,6 +3081,9 @@ public class MainActivity extends Activity {
         lyricsSynced = false;
         lastActiveLyricIdx = -1;
         if (lyricsModeBadge != null) lyricsModeBadge.setText("Letra");
+        if (lyricsSyncMinusBtn != null) lyricsSyncMinusBtn.setVisibility(View.GONE);
+        if (lyricsSyncPlusBtn != null) lyricsSyncPlusBtn.setVisibility(View.GONE);
+        if (lyricsRhythmDots != null) lyricsRhythmDots.setVisibility(View.GONE);
         if (lyricsLinesBox != null) {
             lyricsLinesBox.removeAllViews();
             lyricsBodyTv.setText(message);
@@ -2988,16 +3109,18 @@ public class MainActivity extends Activity {
             List<LyricLine> parsed = parseLrcLines(rawLrc);
             if (!parsed.isEmpty()) {
                 lyricsSynced = true;
-                if (lyricsModeBadge != null) lyricsModeBadge.setText("Sincronizada");
+                if (lyricsSyncMinusBtn != null) lyricsSyncMinusBtn.setVisibility(View.VISIBLE);
+                if (lyricsSyncPlusBtn != null) lyricsSyncPlusBtn.setVisibility(View.VISIBLE);
+                updateLyricsBadgeLabel();
                 for (int i = 0; i < parsed.size(); i++) {
                     final LyricLine line = parsed.get(i);
                     TextView tv = new TextView(this);
                     tv.setText(line.text);
-                    tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 21f);
+                    tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, line.isBreak ? 18f : 21f);
                     tv.setTypeface(Typeface.DEFAULT_BOLD);
-                    tv.setTextColor(Color.parseColor("#99FFFFFF"));
+                    tv.setTextColor(Color.parseColor(line.isBreak ? "#66FFFFFF" : "#99FFFFFF"));
                     tv.setLineSpacing(dp(3), 1.08f);
-                    tv.setPadding(dp(10), dp(10), dp(10), dp(10));
+                    tv.setPadding(dp(10), dp(line.isBreak ? 6 : 10), dp(10), dp(line.isBreak ? 6 : 10));
                     tv.setPivotX(0f);
                     tv.setOnClickListener(v -> {
                         if (mp != null) {
@@ -3026,7 +3149,10 @@ public class MainActivity extends Activity {
         }
 
         lyricsSynced = false;
+        if (lyricsSyncMinusBtn != null) lyricsSyncMinusBtn.setVisibility(View.GONE);
+        if (lyricsSyncPlusBtn != null) lyricsSyncPlusBtn.setVisibility(View.GONE);
         if (lyricsModeBadge != null) lyricsModeBadge.setText("Letras.com");
+        if (lyricsRhythmDots != null) lyricsRhythmDots.setVisibility(View.VISIBLE);
         String[] rows = payload.replace("\r\n", "\n").replace("\r", "\n").split("\n");
         for (String row : rows) {
             String trimmed = row.trim();
@@ -3065,14 +3191,43 @@ public class MainActivity extends Activity {
             }
         }
         if (!lyricsSynced || activeLyricLines.isEmpty()) return;
-        int activeIdx = 0;
+
+        // Wait until exact line timestamp (+ user offset) so lyrics never jump ahead early
+        int activeIdx = -1;
         for (int i = 0; i < activeLyricLines.size(); i++) {
-            if (posMs + 160 >= activeLyricLines.get(i).timeMs) {
+            int lineStart = activeLyricLines.get(i).timeMs + currentLyricOffsetMs;
+            if (posMs >= lineStart) {
                 activeIdx = i;
             } else {
                 break;
             }
         }
+
+        // Show pulsing 3-dot rhythm indicator during intro, LRC breaks, or long instrumental gaps
+        boolean showBeatDots = false;
+        if (activeIdx < 0) {
+            showBeatDots = true;
+        } else {
+            LyricLine cur = activeLyricLines.get(activeIdx);
+            if (cur.isBreak) {
+                showBeatDots = true;
+            } else if (activeIdx + 1 < activeLyricLines.size()) {
+                int curStart = cur.timeMs + currentLyricOffsetMs;
+                int nextStart = activeLyricLines.get(activeIdx + 1).timeMs + currentLyricOffsetMs;
+                if ((nextStart - curStart) >= 5200 && (posMs - curStart) >= 3200 && (nextStart - posMs) >= 900) {
+                    showBeatDots = true;
+                }
+            } else if ((durMs - posMs) >= 3000 && (posMs - (cur.timeMs + currentLyricOffsetMs)) >= 4200) {
+                showBeatDots = true;
+            }
+        }
+        if (lyricsRhythmDots != null) {
+            int wantVis = showBeatDots ? View.VISIBLE : View.GONE;
+            if (lyricsRhythmDots.getVisibility() != wantVis) {
+                lyricsRhythmDots.setVisibility(wantVis);
+            }
+        }
+
         if (activeIdx == lastActiveLyricIdx) return;
         lastActiveLyricIdx = activeIdx;
         for (int i = 0; i < activeLyricLines.size(); i++) {
@@ -3081,18 +3236,18 @@ public class MainActivity extends Activity {
             if (i == activeIdx) {
                 tv.setTextColor(Color.WHITE);
                 tv.setBackground(pill(Color.parseColor("#1FFFFFFF"), 12));
-                tv.animate().scaleX(1.03f).scaleY(1.03f).alpha(1f).setDuration(200).start();
+                tv.animate().scaleX(1.03f).scaleY(1.03f).alpha(1f).setDuration(220).start();
             } else if (i < activeIdx) {
                 tv.setTextColor(Color.parseColor("#5CFFFFFF"));
                 tv.setBackground(null);
-                tv.animate().scaleX(1f).scaleY(1f).alpha(0.68f).setDuration(200).start();
+                tv.animate().scaleX(1f).scaleY(1f).alpha(0.68f).setDuration(220).start();
             } else {
                 tv.setTextColor(Color.parseColor("#A8FFFFFF"));
                 tv.setBackground(null);
-                tv.animate().scaleX(1f).scaleY(1f).alpha(0.88f).setDuration(200).start();
+                tv.animate().scaleX(1f).scaleY(1f).alpha(0.88f).setDuration(220).start();
             }
         }
-        if (lyricsScroll != null && (System.currentTimeMillis() - lastUserLyricTouchMs) > 3800L) {
+        if (activeIdx >= 0 && lyricsScroll != null && (System.currentTimeMillis() - lastUserLyricTouchMs) > 3800L) {
             TextView activeTv = activeLyricLines.get(activeIdx).view;
             if (activeTv != null) {
                 int targetY = Math.max(0, activeTv.getTop() - (lyricsScroll.getHeight() / 3));
@@ -3103,6 +3258,7 @@ public class MainActivity extends Activity {
 
     private void loadLyricsForTrack(final Track t) {
         if (t == null) return;
+        currentLyricOffsetMs = (prefs != null) ? prefs.getInt(lyricOffsetKey(t.id), 0) : 0;
         if (lyricsTitleTv != null) lyricsTitleTv.setText(t.title);
         if (lyricsArtistTv != null) lyricsArtistTv.setText(t.artist);
         syncLyricsPlayButton();
@@ -3123,6 +3279,14 @@ public class MainActivity extends Activity {
                 }
             } catch (Exception ignored) {}
         }
+        double trackSecsTmp = -1d;
+        if (mp != null) {
+            try {
+                int d = mp.getDuration();
+                if (d > 5000) trackSecsTmp = d / 1000.0d;
+            } catch (Exception ignored) {}
+        }
+        final double targetSecs = trackSecsTmp;
         ui.post(() -> renderLyricsStatus("Buscando letra sincronizada..."));
         netPool.execute(() -> {
             String[] pair = resolveSearchPair(t);
@@ -3130,13 +3294,14 @@ public class MainActivity extends Activity {
             String qa = pair[1];
             String payload = "";
 
-            // 1. Try synced LRC lyrics first from LRCLIB so real-time line highlight works
+            // 1. Pick the LRCLIB syncedLyrics candidate whose duration best matches this audio file
             if (!qt.isEmpty()) {
                 String[] lrcQueries = !qa.isEmpty()
                     ? new String[]{(qt + " " + qa).trim(), qt}
                     : new String[]{qt};
+                String bestSynced = "";
+                double bestDiff = Double.MAX_VALUE;
                 for (String lq : lrcQueries) {
-                    if (!payload.isEmpty()) break;
                     try {
                         String searchUrl = "https://lrclib.net/api/search?q=" + URLEncoder.encode(lq, "UTF-8");
                         byte[] rawResp = httpGetBytes(searchUrl, 512 * 1024);
@@ -3147,13 +3312,23 @@ public class MainActivity extends Activity {
                                 if (!item.isNull("syncedLyrics")) {
                                     String synced = item.optString("syncedLyrics", "").trim();
                                     if (!synced.isEmpty() && !"null".equals(synced) && synced.contains("[")) {
-                                        payload = "@LRC\n" + synced;
-                                        break;
+                                        double itemDur = item.optDouble("duration", -1d);
+                                        double diff = (targetSecs > 0d && itemDur > 0d)
+                                            ? Math.abs(targetSecs - itemDur)
+                                            : (bestSynced.isEmpty() ? 0d : 9999d);
+                                        if (bestSynced.isEmpty() || diff < bestDiff) {
+                                            bestDiff = diff;
+                                            bestSynced = synced;
+                                        }
                                     }
                                 }
                             }
                         }
                     } catch (Exception ignored) {}
+                    if (!bestSynced.isEmpty() && bestDiff <= 3.5d) break;
+                }
+                if (!bestSynced.isEmpty()) {
+                    payload = "@LRC\n" + bestSynced;
                 }
             }
 
