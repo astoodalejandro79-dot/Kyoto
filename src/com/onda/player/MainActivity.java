@@ -1184,7 +1184,7 @@ public class MainActivity extends Activity {
         });
         listView.setOnItemClickListener((p, v, pos, id) -> {
             if (pos >= 0 && pos < shownTracks.size()) {
-                playTrack(shownTracks.get(pos), true);
+                playTrack(shownTracks.get(pos), false);
             }
         });
         playWrap.setOnClickListener(v -> togglePlayPause());
@@ -1534,7 +1534,7 @@ public class MainActivity extends Activity {
         settingsContent.addView(clearCacheBtn, ccLp);
 
         TextView foot = new TextView(this);
-        foot.setText(rustReady ? "Onda 8.0 · Núcleo nativo Rust activo" : "Onda 8.0 · Modo respaldo nativo");
+        foot.setText(rustReady ? "Onda 8.1 · Núcleo nativo Rust activo" : "Onda 8.1 · Modo respaldo nativo");
         foot.setTextColor(p.muted);
         foot.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         foot.setGravity(Gravity.CENTER);
