@@ -8,6 +8,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -23,6 +24,7 @@ import android.graphics.Shader;
 import android.graphics.SweepGradient;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.media.MediaMetadataRetriever;
 import android.media.MediaPlayer;
 import android.media.PlaybackParams;
@@ -43,6 +45,8 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
+import android.view.animation.AccelerateInterpolator;
+import android.view.animation.DecelerateInterpolator;
 import android.view.animation.OvershootInterpolator;
 import android.widget.BaseAdapter;
 import android.widget.EditText;
@@ -780,6 +784,12 @@ public class MainActivity extends Activity {
         return d;
     }
 
+    private RippleDrawable roundedCardRipple(int fillColor, int rippleColor, int radiusDp) {
+        GradientDrawable content = pill(fillColor, radiusDp);
+        GradientDrawable mask = pill(Color.WHITE, radiusDp);
+        return new RippleDrawable(ColorStateList.valueOf(rippleColor), content, mask);
+    }
+
     private int withAlpha(int color, int alpha) {
         return Color.argb(alpha, Color.red(color), Color.green(color), Color.blue(color));
     }
@@ -951,6 +961,8 @@ public class MainActivity extends Activity {
         listView = new ListView(this);
         listView.setDivider(null);
         listView.setDividerHeight(dp(8));
+        listView.setSelector(android.R.color.transparent);
+        listView.setCacheColorHint(Color.TRANSPARENT);
         adapter = new TrackAdapter();
         listView.setAdapter(adapter);
         libraryView.addView(listView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
@@ -1534,7 +1546,7 @@ public class MainActivity extends Activity {
         settingsContent.addView(clearCacheBtn, ccLp);
 
         TextView foot = new TextView(this);
-        foot.setText(rustReady ? "Onda 8.1 · Núcleo nativo Rust activo" : "Onda 8.1 · Modo respaldo nativo");
+        foot.setText(rustReady ? "Onda 8.2 · Núcleo nativo Rust activo" : "Onda 8.2 · Modo respaldo nativo");
         foot.setTextColor(p.muted);
         foot.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         foot.setGravity(Gravity.CENTER);
@@ -1675,8 +1687,26 @@ public class MainActivity extends Activity {
 
     private void closePlayerScreen() {
         libraryView.setVisibility(View.VISIBLE);
-        if (currentTrack != null) miniBar.setVisibility(View.VISIBLE);
-        playerView.setVisibility(View.GONE);
+        libraryView.setAlpha(0.7f);
+        libraryView.animate().alpha(1f).setDuration(220).start();
+        if (currentTrack != null) {
+            miniBar.setVisibility(View.VISIBLE);
+            miniBar.setAlpha(0f);
+            miniBar.setTranslationY(dp(18));
+            miniBar.animate().alpha(1f).translationY(0f).setDuration(240).setInterpolator(new DecelerateInterpolator()).start();
+        }
+        playerView.animate().cancel();
+        playerView.animate()
+            .translationY(dp(72))
+            .alpha(0f)
+            .setDuration(230)
+            .setInterpolator(new AccelerateInterpolator(1.1f))
+            .withEndAction(() -> {
+                playerView.setVisibility(View.GONE);
+                playerView.setTranslationY(0f);
+                playerView.setAlpha(1f);
+            })
+            .start();
     }
 
     private void applyPlaybackSpeed() {
@@ -2157,6 +2187,25 @@ public class MainActivity extends Activity {
             mp.prepareAsync();
         } catch (Exception ignored) {}
 
+        boolean miniWasHidden = (miniBar.getVisibility() != View.VISIBLE);
+        View[] textTargets = new View[]{nowTitle, nowArtist, nowAlbum, miniTitle, miniArtist};
+        for (View tv : textTargets) {
+            tv.animate().cancel();
+            tv.setAlpha(0.22f);
+            tv.setTranslationY(dp(6));
+            tv.animate().alpha(1f).translationY(0f).setDuration(250).setInterpolator(new DecelerateInterpolator()).start();
+        }
+        bigArtWrap.animate().cancel();
+        bigArtWrap.setScaleX(0.92f);
+        bigArtWrap.setScaleY(0.92f);
+        bigArtWrap.setAlpha(0.35f);
+        bigArtWrap.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(280).setInterpolator(new DecelerateInterpolator()).start();
+
+        miniDisc.animate().cancel();
+        miniDisc.setScaleX(0.84f);
+        miniDisc.setScaleY(0.84f);
+        miniDisc.animate().scaleX(1f).scaleY(1f).setDuration(260).setInterpolator(new OvershootInterpolator(1.1f)).start();
+
         nowTitle.setText(t.title);
         nowArtist.setText(t.artist);
         nowAlbum.setText(t.album);
@@ -2164,8 +2213,16 @@ public class MainActivity extends Activity {
         miniArtist.setText(t.artist);
         bindArt(t, bigArt, bigArtLetter, true);
         bindMiniDisc(t);
-        if (openScreen) openPlayerScreen();
-        else if (libraryView.getVisibility() == View.VISIBLE) miniBar.setVisibility(View.VISIBLE);
+        if (openScreen) {
+            openPlayerScreen();
+        } else if (libraryView.getVisibility() == View.VISIBLE) {
+            miniBar.setVisibility(View.VISIBLE);
+            if (miniWasHidden) {
+                miniBar.setAlpha(0f);
+                miniBar.setTranslationY(dp(24));
+                miniBar.animate().alpha(1f).translationY(0f).setDuration(240).setInterpolator(new DecelerateInterpolator()).start();
+            }
+        }
         applyPalette();
     }
 
@@ -2242,7 +2299,8 @@ public class MainActivity extends Activity {
             row.setPadding(dp(10), dp(8), dp(10), dp(8));
             boolean active = currentTrack != null && currentTrack.id == t.id;
             int baseColor = active ? p.container : p.s2;
-            row.setBackground(pill(customBgBitmap != null ? withAlpha(baseColor, 224) : baseColor, 20));
+            int cardColor = customBgBitmap != null ? withAlpha(baseColor, 224) : baseColor;
+            row.setBackground(roundedCardRipple(cardColor, withAlpha(p.primary, 68), 20));
 
             FrameLayout thumbBox = new FrameLayout(MainActivity.this);
             thumbBox.setBackground(pill(p.s3, 12));
