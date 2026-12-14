@@ -11,10 +11,11 @@ case "$(uname -m)" in
     *) ABI="arm64-v8a" ;;
 esac
 
-VER=$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' AndroidManifest.xml | head -n 1)
-[ -z "$VER" ] && VER="9.0"
+RAW_VER=$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' AndroidManifest.xml | head -n 1)
+[ -z "$RAW_VER" ] && RAW_VER="definitive-update"
+VER_SLUG=$(echo "$RAW_VER" | tr '[:upper:] ' '[:lower:]-' | tr -cd 'a-z0-9.-')
 BUILD_DATE=$(date +%Y-%m-%d)
-OUT_APK="$HOME/storage/downloads/onda-v${VER}-${BUILD_DATE}.apk"
+OUT_APK="$HOME/storage/downloads/onda-${VER_SLUG}-${BUILD_DATE}.apk"
 
 mkdir -p "lib/$ABI"
 rustc --edition 2021 --crate-type=cdylib \

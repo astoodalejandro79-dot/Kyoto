@@ -4,6 +4,7 @@ import android.Manifest;
 import android.app.Activity;
 import android.content.ContentResolver;
 import android.content.ContentUris;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -28,16 +29,21 @@ import android.graphics.drawable.Drawable;
 import android.graphics.drawable.RippleDrawable;
 import android.media.MediaMetadataRetriever;
 import android.media.MediaPlayer;
+import android.media.MediaScannerConnection;
 import android.media.PlaybackParams;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.text.Editable;
+import android.text.SpannableString;
+import android.text.Spanned;
+import android.text.style.ForegroundColorSpan;
 import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.util.TypedValue;
@@ -57,6 +63,7 @@ import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.VideoView;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.ByteArrayOutputStream;
@@ -85,6 +92,7 @@ public class MainActivity extends Activity {
     private static final int REQ_PICK_COVER = 42;
     private static final int REQ_PICK_FOLDER = 43;
     private static final int REQ_PICK_BG = 44;
+    private static final int REQ_PICK_MP4 = 45;
     private static boolean rustReady = false;
 
     static {
@@ -492,6 +500,11 @@ public class MainActivity extends Activity {
         static final int BACK = 13;
         static final int FOLDER = 14;
         static final int MIC = 15;
+        static final int MENU = 16;
+        static final int NOTE = 17;
+        static final int VIDEO = 18;
+        static final int SEARCH = 19;
+        static final int SPARK = 20;
 
         private int kind;
         private int tint = Color.WHITE;
@@ -637,6 +650,12 @@ public class MainActivity extends Activity {
                 path.lineTo(cx - 7.5f * u, cy + 5.5f * u);
                 path.close();
                 c.drawPath(path, stroke);
+            } else if (kind == MENU) {
+                float x0 = w * 0.16f;
+                float x1 = w * 0.84f;
+                c.drawLine(x0, h * 0.28f, x1, h * 0.28f, stroke);
+                c.drawLine(x0, h * 0.50f, x1, h * 0.50f, stroke);
+                c.drawLine(x0, h * 0.72f, x1, h * 0.72f, stroke);
             } else if (kind == MIC) {
                 stroke.setStrokeWidth(Math.max(1.8f, 1.9f * u));
                 oval.set(cx - 3.0f * u, cy - 7.4f * u, cx + 3.0f * u, cy + 0.6f * u);
@@ -645,6 +664,35 @@ public class MainActivity extends Activity {
                 c.drawArc(oval, 0f, 180f, false, stroke);
                 c.drawLine(cx, cy + 3.4f * u, cx, cy + 6.8f * u, stroke);
                 c.drawLine(cx - 3.4f * u, cy + 6.8f * u, cx + 3.4f * u, cy + 6.8f * u, stroke);
+            } else if (kind == NOTE) {
+                stroke.setStrokeWidth(Math.max(1.8f, 1.9f * u));
+                c.drawLine(cx - 2.2f * u, cy + 4.8f * u, cx - 2.2f * u, cy - 6.2f * u, stroke);
+                c.drawLine(cx + 5.2f * u, cy + 3.2f * u, cx + 5.2f * u, cy - 7.4f * u, stroke);
+                c.drawLine(cx - 2.2f * u, cy - 6.2f * u, cx + 5.2f * u, cy - 7.4f * u, stroke);
+                c.drawCircle(cx - 4.4f * u, cy + 4.8f * u, 2.3f * u, fill);
+                c.drawCircle(cx + 3.0f * u, cy + 3.2f * u, 2.3f * u, fill);
+            } else if (kind == VIDEO) {
+                stroke.setStrokeWidth(Math.max(1.8f, 1.9f * u));
+                oval.set(cx - 7.6f * u, cy - 5.6f * u, cx + 7.6f * u, cy + 5.6f * u);
+                c.drawRoundRect(oval, 2.6f * u, 2.6f * u, stroke);
+                path.moveTo(cx - 1.8f * u, cy - 2.8f * u);
+                path.lineTo(cx + 3.2f * u, cy);
+                path.lineTo(cx - 1.8f * u, cy + 2.8f * u);
+                path.close();
+                c.drawPath(path, fill);
+            } else if (kind == SEARCH) {
+                stroke.setStrokeWidth(Math.max(1.8f, 1.9f * u));
+                c.drawCircle(cx - 1.6f * u, cy - 1.6f * u, 5.2f * u, stroke);
+                c.drawLine(cx + 2.2f * u, cy + 2.2f * u, cx + 6.8f * u, cy + 6.8f * u, stroke);
+            } else if (kind == SPARK) {
+                stroke.setStrokeWidth(Math.max(1.7f, 1.8f * u));
+                path.moveTo(cx, cy - 7.2f * u);
+                path.quadTo(cx, cy, cx + 7.2f * u, cy);
+                path.quadTo(cx, cy, cx, cy + 7.2f * u);
+                path.quadTo(cx, cy, cx - 7.2f * u, cy);
+                path.quadTo(cx, cy, cx, cy - 7.2f * u);
+                path.close();
+                c.drawPath(path, stroke);
             }
         }
     }
@@ -708,7 +756,64 @@ public class MainActivity extends Activity {
     private LinearLayout playerView;
     private LinearLayout miniBar;
     private EditText searchBox;
+    private static final class VideoItem {
+        final Uri uri;
+        final String title;
+        final long durationMs;
+        VideoItem(Uri uri, String title, long durationMs) {
+            this.uri = uri;
+            this.title = title;
+            this.durationMs = durationMs;
+        }
+    }
+
     private TextView tabAll;
+    private static final class OnlineTrack {
+        final String id;
+        final String title;
+        final String artist;
+        final int durationSecs;
+        final long playCount;
+        final String externalUrl;
+        OnlineTrack(String id, String title, String artist, int durationSecs, long playCount, String externalUrl) {
+            this.id = id;
+            this.title = title;
+            this.artist = artist;
+            this.durationSecs = durationSecs;
+            this.playCount = playCount;
+            this.externalUrl = externalUrl;
+        }
+    }
+
+    private TextView tabMp4;
+    private TextView tabBetaSearch;
+    private FrameLayout drawerBackdrop;
+    private LinearLayout drawerPanel;
+    private FrameLayout menuBtnWrap;
+    private IconView menuBtnIcon;
+    private FrameLayout changelogOverlay;
+    private LinearLayout changelogCard;
+    private LinearLayout onlineSearchView;
+    private EditText onlineSearchInput;
+    private LinearLayout onlineResultsBox;
+    private LinearLayout mp4LibraryView;
+    private LinearLayout mp4ListBox;
+    private FrameLayout videoPlayerOverlay;
+    private VideoView videoView;
+    private LinearLayout videoHudTop;
+    private LinearLayout videoHudBottom;
+    private TextView videoTitleTv;
+    private TextView videoCurTimeTv;
+    private TextView videoTotTimeTv;
+    private View videoProgFill;
+    private FrameLayout videoPlayBtn;
+    private IconView videoPlayIcon;
+    private boolean videoControlsVisible = true;
+    private boolean videoScrubbing = false;
+    private int videoSeekTargetMs = 0;
+    private long videoSeekHoldUntilMs = 0L;
+    private View videoProgThumb;
+    private String lyricsSyncLabel = "Sincronizada";
     private TextView tabFavs;
     private ListView listView;
     private TrackAdapter adapter;
@@ -775,7 +880,9 @@ public class MainActivity extends Activity {
         final int timeMs;
         final String text;
         final boolean isBreak;
-        TextView view;
+        View view;
+        TextView glyphView;
+        int lastLitChars = -1;
         LyricLine(int timeMs, String text, boolean isBreak) {
             this.timeMs = timeMs;
             this.text = text;
@@ -803,6 +910,10 @@ public class MainActivity extends Activity {
     private boolean lyricsSynced = false;
     private int lastActiveLyricIdx = -1;
     private long lastUserLyricTouchMs = 0L;
+    private float noteAnimPhase = 0f;
+    private int lyricSizeMode = 1;
+    private boolean lyricAlignCenter = false;
+    private int artCornerMode = 0;
     private FrameLayout splashOverlay;
     private FrameLayout bigArtWrap;
     private TextView nowTitle;
@@ -841,6 +952,8 @@ public class MainActivity extends Activity {
             if (lyricsRhythmDots != null) {
                 lyricsRhythmDots.step(isPlaying);
             }
+            stepActiveMusicalNote();
+            updateVideoPlayerProgress();
             if (sleepEndMs > 0L && System.currentTimeMillis() >= sleepEndMs) {
                 sleepEndMs = 0L;
                 activeSleepMins = 0;
@@ -929,7 +1042,7 @@ public class MainActivity extends Activity {
     }
 
     private File lyricsFile(long trackId) {
-        File dir = new File(getFilesDir(), "lyrics_v6");
+        File dir = new File(getFilesDir(), "lyrics_v10");
         if (!dir.exists()) dir.mkdirs();
         return new File(dir, trackId + ".txt");
     }
@@ -945,6 +1058,9 @@ public class MainActivity extends Activity {
         prefs = getSharedPreferences("onda_native", MODE_PRIVATE);
         Set<String> savedBlockedCovers = prefs.getStringSet("blocked_online_covers", null);
         if (savedBlockedCovers != null) blockedOnlineCoverIds.addAll(savedBlockedCovers);
+        lyricSizeMode = prefs.getInt("lyric_size_mode", 1);
+        lyricAlignCenter = prefs.getBoolean("lyric_align_center", false);
+        artCornerMode = prefs.getInt("art_corner_mode", 0);
         themeIdx = prefs.getInt("theme", 0) % palettes.length;
         bgDimPct = prefs.getInt("bg_dim", 65);
         smoothFade = prefs.getBoolean("smooth_fade", true);
@@ -969,7 +1085,18 @@ public class MainActivity extends Activity {
             public void onTogglePlay() { ui.post(() -> togglePlayPause()); }
             public void onPrev() { ui.post(() -> skipTrack(-1)); }
             public void onNext() { ui.post(() -> skipTrack(1)); }
+            public void onSeekTo(int posMs) {
+                ui.post(() -> {
+                    try {
+                        if (mp != null) {
+                            mp.seekTo(Math.max(0, posMs));
+                            pushMediaNotification();
+                        }
+                    } catch (Exception ignored) {}
+                });
+            }
         };
+        handleIncomingMediaIntent(getIntent());
 
         if (currentTrack != null) {
             nowTitle.setText(currentTrack.title);
@@ -1056,20 +1183,29 @@ public class MainActivity extends Activity {
         topRow.setOrientation(LinearLayout.HORIZONTAL);
         topRow.setGravity(Gravity.CENTER_VERTICAL);
 
-        tabAll = makePillBtn("Canciones", 16, 8, 12);
-        tabFavs = makePillBtn("Favoritos", 16, 8, 12);
+        menuBtnWrap = makeIconCircle(IconView.MENU, 20);
+        menuBtnIcon = (IconView) menuBtnWrap.getTag();
+        menuBtnWrap.setOnClickListener(v -> openDrawerMenu());
+        topRow.addView(menuBtnWrap, new LinearLayout.LayoutParams(dp(40), dp(40)));
+
+        TextView brandTitle = new TextView(this);
+        brandTitle.setText("Onda");
+        brandTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f);
+        brandTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        brandTitle.setPadding(dp(10), 0, dp(6), 0);
+        topRow.addView(brandTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        tabAll = makePillBtn("Canciones", 13, 7, 11.5f);
+        tabFavs = makePillBtn("Favoritos", 13, 7, 11.5f);
         LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        tLp.setMargins(0, 0, dp(8), 0);
+        tLp.setMargins(dp(6), 0, 0, 0);
         topRow.addView(tabAll, tLp);
         topRow.addView(tabFavs, tLp);
 
-        View spacer = new View(this);
-        topRow.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
-
+        tabMp4 = makePillBtn("MP4", 12, 7, 11f);
+        tabBetaSearch = makePillBtn("BETA", 12, 7, 11f);
         settingsBtnWrap = makeIconCircle(IconView.GEAR, 20);
         settingsBtnIcon = (IconView) settingsBtnWrap.getTag();
-        settingsBtnWrap.setOnClickListener(v -> openSettingsScreen());
-        topRow.addView(settingsBtnWrap, new LinearLayout.LayoutParams(dp(40), dp(40)));
         libraryView.addView(topRow);
 
         updateBanner = makePillBtn("", 14, 8, 12);
@@ -1373,10 +1509,10 @@ public class MainActivity extends Activity {
         lyrMetaCol.addView(lyricsArtistTv);
         lyrTopBar.addView(lyrMetaCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        lyricsSyncMinusBtn = makePillBtn("-0.5s", 7, 5, 10.5f);
+        lyricsSyncMinusBtn = makePillBtn("-0.2s", 7, 5, 10.5f);
         lyricsSyncMinusBtn.setTextColor(Color.WHITE);
         lyricsSyncMinusBtn.setBackground(pill(Color.parseColor("#22FFFFFF"), 99));
-        lyricsSyncMinusBtn.setOnClickListener(v -> adjustLyricOffset(-500));
+        lyricsSyncMinusBtn.setOnClickListener(v -> adjustLyricOffset(-200));
         lyrTopBar.addView(lyricsSyncMinusBtn);
 
         lyricsModeBadge = makePillBtn("Letra", 9, 5, 10.5f);
@@ -1391,19 +1527,14 @@ public class MainActivity extends Activity {
         });
         lyrTopBar.addView(lyricsModeBadge, mbLp);
 
-        lyricsSyncPlusBtn = makePillBtn("+0.5s", 7, 5, 10.5f);
+        lyricsSyncPlusBtn = makePillBtn("+0.2s", 7, 5, 10.5f);
         lyricsSyncPlusBtn.setTextColor(Color.WHITE);
         lyricsSyncPlusBtn.setBackground(pill(Color.parseColor("#22FFFFFF"), 99));
-        lyricsSyncPlusBtn.setOnClickListener(v -> adjustLyricOffset(500));
+        lyricsSyncPlusBtn.setOnClickListener(v -> adjustLyricOffset(200));
         lyrTopBar.addView(lyricsSyncPlusBtn);
         lyricsPanel.addView(lyrTopBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        lyricsRhythmDots = new RhythmDotsView(this);
-        lyricsRhythmDots.setVisibility(View.GONE);
-        LinearLayout.LayoutParams rdLp = new LinearLayout.LayoutParams(dp(74), dp(26));
-        rdLp.gravity = Gravity.START;
-        rdLp.setMargins(dp(8), dp(10), 0, dp(2));
-        lyricsPanel.addView(lyricsRhythmDots, rdLp);
+
 
         lyricsScroll = new ScrollView(this);
         lyricsScroll.setVerticalScrollBarEnabled(false);
@@ -1468,8 +1599,390 @@ public class MainActivity extends Activity {
 
         root.addView(lyricsPanel, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
+        mp4LibraryView = new LinearLayout(this);
+        mp4LibraryView.setOrientation(LinearLayout.VERTICAL);
+        mp4LibraryView.setPadding(dp(14), dp(14), dp(14), dp(24));
+        mp4LibraryView.setVisibility(View.GONE);
+        mp4LibraryView.setClickable(true);
+
+        LinearLayout mp4TopRow = new LinearLayout(this);
+        mp4TopRow.setOrientation(LinearLayout.HORIZONTAL);
+        mp4TopRow.setGravity(Gravity.CENTER_VERTICAL);
+        FrameLayout mp4BackWrap = makeIconCircle(IconView.BACK, 20);
+        mp4BackWrap.setOnClickListener(v -> closeMp4Library());
+        mp4TopRow.addView(mp4BackWrap, new LinearLayout.LayoutParams(dp(40), dp(40)));
+
+        TextView mp4Heading = new TextView(this);
+        mp4Heading.setText("Videos MP4");
+        mp4Heading.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        mp4Heading.setTypeface(Typeface.DEFAULT_BOLD);
+        mp4Heading.setPadding(dp(12), 0, dp(8), 0);
+        mp4TopRow.addView(mp4Heading, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView pickMp4Btn = makePillBtn("Elegir MP4", 12, 7, 11.5f);
+        pickMp4Btn.setOnClickListener(v -> {
+            Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            pick.addCategory(Intent.CATEGORY_OPENABLE);
+            pick.setType("video/*");
+            pick.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"video/mp4", "video/x-matroska", "video/webm", "video/*"});
+            try {
+                startActivityForResult(pick, REQ_PICK_MP4);
+            } catch (Exception ignored) {}
+        });
+        mp4TopRow.addView(pickMp4Btn);
+        mp4LibraryView.addView(mp4TopRow);
+
+        ScrollView mp4Scroll = new ScrollView(this);
+        mp4ListBox = new LinearLayout(this);
+        mp4ListBox.setOrientation(LinearLayout.VERTICAL);
+        mp4ListBox.setPadding(0, dp(12), 0, dp(24));
+        mp4Scroll.addView(mp4ListBox, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams mp4SLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        mp4SLp.setMargins(0, dp(10), 0, 0);
+        mp4LibraryView.addView(mp4Scroll, mp4SLp);
+        root.addView(mp4LibraryView, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        videoPlayerOverlay = new FrameLayout(this);
+        videoPlayerOverlay.setBackgroundColor(Color.BLACK);
+        videoPlayerOverlay.setVisibility(View.GONE);
+        videoPlayerOverlay.setClickable(true);
+
+        videoView = new VideoView(this);
+        videoPlayerOverlay.addView(videoView, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER));
+        videoPlayerOverlay.setOnClickListener(v -> {
+            videoControlsVisible = !videoControlsVisible;
+            int vis = videoControlsVisible ? View.VISIBLE : View.GONE;
+            if (videoHudTop != null) videoHudTop.setVisibility(vis);
+            if (videoHudBottom != null) videoHudBottom.setVisibility(vis);
+        });
+
+        videoHudTop = new LinearLayout(this);
+        videoHudTop.setOrientation(LinearLayout.HORIZONTAL);
+        videoHudTop.setGravity(Gravity.CENTER_VERTICAL);
+        videoHudTop.setPadding(dp(14), dp(14), dp(14), dp(14));
+        videoHudTop.setBackgroundColor(Color.parseColor("#88000000"));
+        FrameLayout vidClose = makeIconCircle(IconView.BACK, 20);
+        vidClose.setBackground(pill(Color.parseColor("#33FFFFFF"), 99));
+        ((IconView) vidClose.getTag()).setIcon(IconView.BACK, Color.WHITE);
+        vidClose.setOnClickListener(v -> closeVideoPlayer());
+        videoHudTop.addView(vidClose, new LinearLayout.LayoutParams(dp(40), dp(40)));
+
+        videoTitleTv = new TextView(this);
+        videoTitleTv.setTextColor(Color.WHITE);
+        videoTitleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
+        videoTitleTv.setTypeface(Typeface.DEFAULT_BOLD);
+        videoTitleTv.setSingleLine(true);
+        videoTitleTv.setEllipsize(TextUtils.TruncateAt.END);
+        videoTitleTv.setPadding(dp(12), 0, dp(8), 0);
+        videoHudTop.addView(videoTitleTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        videoPlayerOverlay.addView(videoHudTop, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP));
+
+        videoHudBottom = new LinearLayout(this);
+        videoHudBottom.setOrientation(LinearLayout.VERTICAL);
+        videoHudBottom.setPadding(dp(18), dp(12), dp(18), dp(18));
+        videoHudBottom.setBackgroundColor(Color.parseColor("#99000000"));
+
+        FrameLayout vidProgTrack = new FrameLayout(this);
+        View vidRail = new View(this);
+        vidRail.setBackground(pill(Color.parseColor("#4AFFFFFF"), 99));
+        vidProgTrack.addView(vidRail, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(6), Gravity.CENTER_VERTICAL));
+        videoProgFill = new View(this);
+        videoProgFill.setBackground(pill(Color.WHITE, 99));
+        vidProgTrack.addView(videoProgFill, new FrameLayout.LayoutParams(0, dp(6), Gravity.CENTER_VERTICAL));
+        videoProgThumb = new View(this);
+        videoProgThumb.setBackground(pill(Color.WHITE, 99));
+        vidProgTrack.addView(videoProgThumb, new FrameLayout.LayoutParams(dp(14), dp(14), Gravity.CENTER_VERTICAL));
+        vidProgTrack.setOnTouchListener((v, ev) -> {
+            if (videoView == null) return false;
+            int act = ev.getActionMasked();
+            if (act == MotionEvent.ACTION_DOWN || act == MotionEvent.ACTION_MOVE
+                || act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
+                if (v.getParent() != null) {
+                    v.getParent().requestDisallowInterceptTouchEvent(true);
+                }
+                try {
+                    int dur = Math.max(1, videoView.getDuration());
+                    int w = Math.max(1, v.getWidth());
+                    float frac = Math.max(0f, Math.min(1f, ev.getX() / (float) w));
+                    int target = Math.round(dur * frac);
+                    videoSeekTargetMs = target;
+                    if (act == MotionEvent.ACTION_DOWN || act == MotionEvent.ACTION_MOVE) {
+                        videoScrubbing = true;
+                        renderVideoBarAt(target, dur);
+                    } else {
+                        videoScrubbing = false;
+                        videoSeekHoldUntilMs = System.currentTimeMillis() + 750L;
+                        renderVideoBarAt(target, dur);
+                        videoView.seekTo(target);
+                    }
+                } catch (Exception ignored) {
+                    videoScrubbing = false;
+                }
+                return true;
+            }
+            return false;
+        });
+        videoHudBottom.addView(vidProgTrack, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(28)));
+
+        LinearLayout vidCtrlRow = new LinearLayout(this);
+        vidCtrlRow.setOrientation(LinearLayout.HORIZONTAL);
+        vidCtrlRow.setGravity(Gravity.CENTER_VERTICAL);
+        vidCtrlRow.setPadding(0, dp(10), 0, 0);
+
+        videoCurTimeTv = new TextView(this);
+        videoCurTimeTv.setTextColor(Color.WHITE);
+        videoCurTimeTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        videoCurTimeTv.setText("0:00");
+        vidCtrlRow.addView(videoCurTimeTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView vidRew = makePillBtn("-10s", 10, 6, 11.5f);
+        vidRew.setTextColor(Color.WHITE);
+        vidRew.setBackground(pill(Color.parseColor("#33FFFFFF"), 99));
+        vidRew.setOnClickListener(v -> {
+            try {
+                if (videoView != null) {
+                    int dur = Math.max(1, videoView.getDuration());
+                    int base = System.currentTimeMillis() < videoSeekHoldUntilMs ? videoSeekTargetMs : videoView.getCurrentPosition();
+                    int target = Math.max(0, base - 10000);
+                    videoSeekTargetMs = target;
+                    videoSeekHoldUntilMs = System.currentTimeMillis() + 750L;
+                    renderVideoBarAt(target, dur);
+                    videoView.seekTo(target);
+                }
+            } catch (Exception ignored) {}
+        });
+        vidCtrlRow.addView(vidRew);
+
+        videoPlayBtn = makeIconCircle(IconView.PAUSE, 22);
+        videoPlayIcon = (IconView) videoPlayBtn.getTag();
+        videoPlayBtn.setBackground(pill(Color.WHITE, 99));
+        videoPlayIcon.setIcon(IconView.PAUSE, Color.BLACK);
+        LinearLayout.LayoutParams vpLp = new LinearLayout.LayoutParams(dp(46), dp(46));
+        vpLp.setMargins(dp(12), 0, dp(12), 0);
+        videoPlayBtn.setOnClickListener(v -> {
+            try {
+                if (videoView != null) {
+                    if (videoView.isPlaying()) {
+                        videoView.pause();
+                        videoPlayIcon.setIcon(IconView.PLAY, Color.BLACK);
+                    } else {
+                        videoView.start();
+                        videoPlayIcon.setIcon(IconView.PAUSE, Color.BLACK);
+                    }
+                }
+            } catch (Exception ignored) {}
+        });
+        vidCtrlRow.addView(videoPlayBtn, vpLp);
+
+        TextView vidFwd = makePillBtn("+10s", 10, 6, 11.5f);
+        vidFwd.setTextColor(Color.WHITE);
+        vidFwd.setBackground(pill(Color.parseColor("#33FFFFFF"), 99));
+        vidFwd.setOnClickListener(v -> {
+            try {
+                if (videoView != null) {
+                    int dur = Math.max(1, videoView.getDuration());
+                    int base = System.currentTimeMillis() < videoSeekHoldUntilMs ? videoSeekTargetMs : videoView.getCurrentPosition();
+                    int target = Math.min(dur, base + 10000);
+                    videoSeekTargetMs = target;
+                    videoSeekHoldUntilMs = System.currentTimeMillis() + 750L;
+                    renderVideoBarAt(target, dur);
+                    videoView.seekTo(target);
+                }
+            } catch (Exception ignored) {}
+        });
+        vidCtrlRow.addView(vidFwd);
+
+        videoTotTimeTv = new TextView(this);
+        videoTotTimeTv.setTextColor(Color.WHITE);
+        videoTotTimeTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        videoTotTimeTv.setGravity(Gravity.END);
+        videoTotTimeTv.setText("0:00");
+        vidCtrlRow.addView(videoTotTimeTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        videoHudBottom.addView(vidCtrlRow);
+        videoPlayerOverlay.addView(videoHudBottom, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
+
+        root.addView(videoPlayerOverlay, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        onlineSearchView = new LinearLayout(this);
+        onlineSearchView.setOrientation(LinearLayout.VERTICAL);
+        onlineSearchView.setPadding(dp(14), dp(14), dp(14), dp(24));
+        onlineSearchView.setVisibility(View.GONE);
+        onlineSearchView.setClickable(true);
+
+        LinearLayout betaTopRow = new LinearLayout(this);
+        betaTopRow.setOrientation(LinearLayout.HORIZONTAL);
+        betaTopRow.setGravity(Gravity.CENTER_VERTICAL);
+        FrameLayout betaBackWrap = makeIconCircle(IconView.BACK, 20);
+        betaBackWrap.setOnClickListener(v -> closeOnlineSearchBeta());
+        betaTopRow.addView(betaBackWrap, new LinearLayout.LayoutParams(dp(40), dp(40)));
+
+        TextView betaHeading = new TextView(this);
+        betaHeading.setText("Buscar música online");
+        betaHeading.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f);
+        betaHeading.setTypeface(Typeface.DEFAULT_BOLD);
+        betaHeading.setPadding(dp(12), 0, dp(8), 0);
+        betaTopRow.addView(betaHeading, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView betaPillTag = makePillBtn("BETA", 9, 4, 10f);
+        betaTopRow.addView(betaPillTag);
+        onlineSearchView.addView(betaTopRow);
+
+        LinearLayout betaQueryRow = new LinearLayout(this);
+        betaQueryRow.setOrientation(LinearLayout.HORIZONTAL);
+        betaQueryRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams bqrLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bqrLp.setMargins(0, dp(12), 0, dp(8));
+
+        onlineSearchInput = new EditText(this);
+        onlineSearchInput.setHint("Canción o artista abierto (Audius)...");
+        onlineSearchInput.setSingleLine(true);
+        onlineSearchInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        onlineSearchInput.setPadding(dp(14), dp(10), dp(14), dp(10));
+        betaQueryRow.addView(onlineSearchInput, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView betaGoBtn = makePillBtn("Buscar", 14, 10, 12f);
+        LinearLayout.LayoutParams bgbLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bgbLp.setMargins(dp(8), 0, 0, 0);
+        betaGoBtn.setOnClickListener(v -> runOnlineMusicSearch(onlineSearchInput.getText().toString().trim()));
+        betaQueryRow.addView(betaGoBtn, bgbLp);
+        onlineSearchView.addView(betaQueryRow, bqrLp);
+
+        ScrollView betaScroll = new ScrollView(this);
+        onlineResultsBox = new LinearLayout(this);
+        onlineResultsBox.setOrientation(LinearLayout.VERTICAL);
+        onlineResultsBox.setPadding(0, dp(6), 0, dp(24));
+        betaScroll.addView(onlineResultsBox, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        onlineSearchView.addView(betaScroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        root.addView(onlineSearchView, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        drawerBackdrop = new FrameLayout(this);
+        drawerBackdrop.setBackgroundColor(Color.parseColor("#88000000"));
+        drawerBackdrop.setVisibility(View.GONE);
+        drawerBackdrop.setOnClickListener(v -> closeDrawerMenu());
+
+        drawerPanel = new LinearLayout(this);
+        drawerPanel.setOrientation(LinearLayout.VERTICAL);
+        drawerPanel.setPadding(dp(18), dp(26), dp(18), dp(22));
+        drawerPanel.setClickable(true);
+        TextView drHeader = new TextView(this);
+        drHeader.setText("Onda · Definitive Update");
+        drHeader.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f);
+        drHeader.setTypeface(Typeface.DEFAULT_BOLD);
+        drawerPanel.addView(drHeader);
+
+        TextView drSub = new TextView(this);
+        drSub.setText("ligero, rápido y gratis");
+        drSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        drSub.setAlpha(0.75f);
+        LinearLayout.LayoutParams dsubLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        dsubLp.setMargins(0, dp(2), 0, dp(18));
+        drawerPanel.addView(drSub, dsubLp);
+
+        String[] drLabels = new String[]{
+            "Canciones",
+            "Favoritos",
+            "Videos MP4",
+            "Buscar música (BETA)",
+            "Novedades · Definitive Update",
+            "Ajustes"
+        };
+        int[] drIcons = new int[]{
+            IconView.NOTE,
+            IconView.HEART_FILLED,
+            IconView.VIDEO,
+            IconView.SEARCH,
+            IconView.SPARK,
+            IconView.GEAR
+        };
+        for (int i = 0; i < drLabels.length; i++) {
+            final int idx = i;
+            LinearLayout rowBtn = new LinearLayout(this);
+            rowBtn.setOrientation(LinearLayout.HORIZONTAL);
+            rowBtn.setGravity(Gravity.CENTER_VERTICAL);
+            rowBtn.setPadding(dp(14), dp(12), dp(14), dp(12));
+            IconView ic = new IconView(this, drIcons[i]);
+            ic.setIcon(drIcons[i], palettes[themeIdx].primary);
+            LinearLayout.LayoutParams icLp = new LinearLayout.LayoutParams(dp(18), dp(18));
+            icLp.setMargins(0, 0, dp(12), 0);
+            rowBtn.addView(ic, icLp);
+            TextView lbl = new TextView(this);
+            lbl.setText(drLabels[i]);
+            lbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+            lbl.setTypeface(Typeface.DEFAULT_BOLD);
+            lbl.setTextColor(palettes[themeIdx].on);
+            rowBtn.addView(lbl, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            LinearLayout.LayoutParams diLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            diLp.setMargins(0, 0, 0, dp(8));
+            rowBtn.setOnClickListener(v -> {
+                closeDrawerMenu();
+                if (idx == 0) {
+                    activeTab = 0;
+                    filterTracks();
+                    applyPalette();
+                } else if (idx == 1) {
+                    activeTab = 1;
+                    filterTracks();
+                    applyPalette();
+                } else if (idx == 2) {
+                    openMp4Library();
+                } else if (idx == 3) {
+                    openOnlineSearchBeta();
+                } else if (idx == 4) {
+                    showChangelogModal();
+                } else if (idx == 5) {
+                    openSettingsScreen();
+                }
+            });
+            drawerPanel.addView(rowBtn, diLp);
+        }
+        drawerBackdrop.addView(drawerPanel, new FrameLayout.LayoutParams(dp(268), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.START));
+        root.addView(drawerBackdrop, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        changelogOverlay = new FrameLayout(this);
+        changelogOverlay.setBackgroundColor(Color.parseColor("#99000000"));
+        changelogOverlay.setVisibility(View.GONE);
+        changelogOverlay.setOnClickListener(v -> closeChangelogModal());
+        changelogCard = new LinearLayout(this);
+        changelogCard.setOrientation(LinearLayout.VERTICAL);
+        changelogCard.setPadding(dp(22), dp(22), dp(22), dp(20));
+        changelogCard.setClickable(true);
+        TextView clTitle = new TextView(this);
+        clTitle.setText("Novedades · Definitive Update");
+        clTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f);
+        clTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        changelogCard.addView(clTitle);
+
+        TextView clBody = new TextView(this);
+        clBody.setText(
+            "• Sincronización vocal por sílabas con ajuste fino de ±0.2s por canción.\n"
+            + "• Personalización extra: tamaño y alineación de letras + forma de carátula.\n"
+            + "• Menú lateral con 3 barritas (≡), icono geométrico y nueva pantalla de carga.\n"
+            + "• Descargas en Buscar BETA vía MediaStore (Android 10–15) y modo MP4 sin saltos.\n"
+            + "• Nota musical (♫) animada independiente dentro de la letra sincronizada."
+        );
+        clBody.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        clBody.setLineSpacing(dp(5), 1.08f);
+        LinearLayout.LayoutParams clbLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clbLp.setMargins(0, dp(12), 0, dp(18));
+        changelogCard.addView(clBody, clbLp);
+
+        TextView clOk = makePillBtn("Entendido", 16, 10, 13f);
+        clOk.setOnClickListener(v -> closeChangelogModal());
+        changelogCard.addView(clOk, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        FrameLayout.LayoutParams ccLp = new FrameLayout.LayoutParams(dp(316), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
+        changelogOverlay.addView(changelogCard, ccLp);
+        root.addView(changelogOverlay, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
         splashOverlay = new FrameLayout(this);
-        splashOverlay.setBackgroundColor(palettes[themeIdx].bg);
+        int spTop = blendColor(Color.parseColor("#111018"), palettes[themeIdx].primary, 0.24f);
+        int spBot = Color.parseColor("#0B0A0F");
+        splashOverlay.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, new int[]{spTop, spBot}));
         LinearLayout splashInner = new LinearLayout(this);
         splashInner.setOrientation(LinearLayout.VERTICAL);
         splashInner.setGravity(Gravity.CENTER);
@@ -1481,20 +1994,40 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {}
         splashIcon.setScaleType(ImageView.ScaleType.FIT_CENTER);
         splashIcon.setClipToOutline(true);
-        splashIcon.setBackground(pill(palettes[themeIdx].s2, 28));
-        splashInner.addView(splashIcon, new LinearLayout.LayoutParams(dp(116), dp(116)));
+        splashIcon.setBackground(pill(Color.parseColor("#121118"), 28));
+        splashInner.addView(splashIcon, new LinearLayout.LayoutParams(dp(104), dp(104)));
 
         TextView splashName = new TextView(this);
         splashName.setText("Onda");
-        splashName.setTextColor(palettes[themeIdx].on);
-        splashName.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
+        splashName.setTextColor(Color.WHITE);
+        splashName.setTextSize(TypedValue.COMPLEX_UNIT_SP, 28f);
         splashName.setTypeface(Typeface.DEFAULT_BOLD);
         LinearLayout.LayoutParams snLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        snLp.setMargins(0, dp(14), 0, 0);
+        snLp.setMargins(0, dp(16), 0, 0);
         splashInner.addView(splashName, snLp);
+
+        TextView splashTagline = new TextView(this);
+        splashTagline.setText("ligero, rápido y gratis");
+        splashTagline.setTextColor(Color.parseColor("#C8FFFFFF"));
+        splashTagline.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        stLp.setMargins(0, dp(5), 0, dp(22));
+        splashInner.addView(splashTagline, stLp);
+
+        FrameLayout loadTrack = new FrameLayout(this);
+        loadTrack.setBackground(pill(Color.parseColor("#28FFFFFF"), 99));
+        View loadBar = new View(this);
+        loadBar.setBackground(pill(palettes[themeIdx].primary, 99));
+        loadTrack.addView(loadBar, new FrameLayout.LayoutParams(dp(46), ViewGroup.LayoutParams.MATCH_PARENT));
+        splashInner.addView(loadTrack, new LinearLayout.LayoutParams(dp(132), dp(4)));
+        loadBar.animate().translationX(dp(86)).setDuration(1250).setInterpolator(new DecelerateInterpolator()).start();
 
         splashOverlay.addView(splashInner, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
         root.addView(splashOverlay, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        if (!"Definitive Update".equals(prefs.getString("seen_changelog_ver", ""))) {
+            ui.postDelayed(this::showChangelogModal, 1720);
+        }
 
         splashInner.setScaleX(0.84f);
         splashInner.setScaleY(0.84f);
@@ -1510,7 +2043,7 @@ public class MainActivity extends Activity {
                     .withEndAction(() -> splashOverlay.setVisibility(View.GONE))
                     .start();
             }
-        }, 680);
+        }, 1450);
 
         tabAll.setOnClickListener(v -> { activeTab = 0; filterTracks(); applyPalette(); });
         tabFavs.setOnClickListener(v -> { activeTab = 1; filterTracks(); applyPalette(); });
@@ -1576,6 +2109,73 @@ public class MainActivity extends Activity {
         settingsContent.removeAllViews();
         Palette p = palettes[themeIdx];
         int cardFill = customBgBitmap != null ? withAlpha(p.s2, 224) : p.s2;
+
+        settingsContent.addView(makeSectionHeader("Personalización extra", 0, p));
+
+        LinearLayout lyrSizeRow = new LinearLayout(this);
+        lyrSizeRow.setOrientation(LinearLayout.HORIZONTAL);
+        String[] szLabels = new String[]{"Letra pequeña", "Letra normal", "Letra grande"};
+        for (int i = 0; i < szLabels.length; i++) {
+            final int mode = i;
+            TextView b = makePillBtn(szLabels[i], 8, 9, 11f);
+            boolean on = (lyricSizeMode == mode);
+            b.setTextColor(on ? p.onPrimary : p.on);
+            b.setBackground(pill(on ? p.primary : cardFill, 14));
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i < szLabels.length - 1) blp.setMargins(0, 0, dp(6), 0);
+            b.setOnClickListener(v -> {
+                lyricSizeMode = mode;
+                prefs.edit().putInt("lyric_size_mode", mode).apply();
+                rebuildSettingsContent();
+            });
+            lyrSizeRow.addView(b, blp);
+        }
+        settingsContent.addView(lyrSizeRow);
+
+        LinearLayout alignRow = new LinearLayout(this);
+        alignRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams arLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        arLp.setMargins(0, dp(8), 0, 0);
+        String[] alLabels = new String[]{"Letras a la izquierda", "Letras centradas"};
+        for (int i = 0; i < 2; i++) {
+            final boolean center = (i == 1);
+            TextView b = makePillBtn(alLabels[i], 10, 9, 11.5f);
+            boolean on = (lyricAlignCenter == center);
+            b.setTextColor(on ? p.onPrimary : p.on);
+            b.setBackground(pill(on ? p.primary : cardFill, 14));
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i == 0) blp.setMargins(0, 0, dp(6), 0);
+            b.setOnClickListener(v -> {
+                lyricAlignCenter = center;
+                prefs.edit().putBoolean("lyric_align_center", center).apply();
+                rebuildSettingsContent();
+            });
+            alignRow.addView(b, blp);
+        }
+        settingsContent.addView(alignRow, arLp);
+
+        LinearLayout shapeRow = new LinearLayout(this);
+        shapeRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams srLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        srLp.setMargins(0, dp(8), 0, dp(10));
+        String[] shLabels = new String[]{"Portada curva", "Portada suave", "Portada circular"};
+        for (int i = 0; i < shLabels.length; i++) {
+            final int mode = i;
+            TextView b = makePillBtn(shLabels[i], 6, 9, 10.5f);
+            boolean on = (artCornerMode == mode);
+            b.setTextColor(on ? p.onPrimary : p.on);
+            b.setBackground(pill(on ? p.primary : cardFill, 14));
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i < shLabels.length - 1) blp.setMargins(0, 0, dp(6), 0);
+            b.setOnClickListener(v -> {
+                artCornerMode = mode;
+                prefs.edit().putInt("art_corner_mode", mode).apply();
+                applyPalette();
+                rebuildSettingsContent();
+            });
+            shapeRow.addView(b, blp);
+        }
+        settingsContent.addView(shapeRow, srLp);
 
         settingsContent.addView(makeSectionHeader("Tema de color", 0, p));
 
@@ -1944,6 +2544,21 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_PICK_MP4 && resultCode == RESULT_OK && data != null && data.getData() != null) {
+            Uri vUri = data.getData();
+            try {
+                getContentResolver().takePersistableUriPermission(vUri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } catch (Exception ignored) {}
+            String vName = "Video MP4";
+            try (Cursor c = getContentResolver().query(vUri, new String[]{MediaStore.MediaColumns.DISPLAY_NAME}, null, null, null)) {
+                if (c != null && c.moveToFirst()) {
+                    String n = c.getString(0);
+                    if (n != null && !n.trim().isEmpty()) vName = n.trim();
+                }
+            } catch (Exception ignored) {}
+            playMp4Video(vUri, vName);
+            return;
+        }
         if (requestCode == REQ_PICK_BG && resultCode == RESULT_OK && data != null && data.getData() != null) {
             final Uri picked = data.getData();
             artPool.execute(() -> {
@@ -2093,6 +2708,65 @@ public class MainActivity extends Activity {
         tabAll.setTextColor(activeTab == 0 ? p.onPrimary : p.muted);
         tabFavs.setBackground(pill(activeTab == 1 ? p.primary : s1Fill, 99));
         tabFavs.setTextColor(activeTab == 1 ? p.onPrimary : p.muted);
+        if (tabMp4 != null) {
+            tabMp4.setBackground(pill(s1Fill, 99));
+            tabMp4.setTextColor(p.muted);
+        }
+        if (mp4LibraryView != null) {
+            mp4LibraryView.setBackgroundColor(p.bg);
+        }
+        if (tabBetaSearch != null) {
+            tabBetaSearch.setBackground(pill(p.container, 99));
+            tabBetaSearch.setTextColor(p.primary);
+        }
+        if (onlineSearchView != null) {
+            onlineSearchView.setBackgroundColor(p.bg);
+        }
+        if (bigArtWrap != null) {
+            int radDp = artCornerMode == 1 ? 10 : (artCornerMode == 2 ? 180 : 22);
+            bigArtWrap.setBackground(pill(s2Fill, radDp));
+            bigArtWrap.setClipToOutline(true);
+        }
+        if (menuBtnWrap != null && menuBtnIcon != null) {
+            menuBtnWrap.setBackground(pill(s1Fill, 99));
+            menuBtnIcon.setIcon(IconView.MENU, p.on);
+        }
+        if (drawerPanel != null) {
+            drawerPanel.setBackgroundColor(p.bg);
+            for (int i = 0; i < drawerPanel.getChildCount(); i++) {
+                View ch = drawerPanel.getChildAt(i);
+                if (ch instanceof TextView) {
+                    ((TextView) ch).setTextColor(p.on);
+                } else if (ch instanceof LinearLayout) {
+                    LinearLayout row = (LinearLayout) ch;
+                    row.setBackground(pill(s1Fill, 14));
+                    for (int j = 0; j < row.getChildCount(); j++) {
+                        View sub = row.getChildAt(j);
+                        if (sub instanceof IconView) {
+                            IconView iv = (IconView) sub;
+                            iv.setIcon(iv.kind, p.primary);
+                        } else if (sub instanceof TextView) {
+                            ((TextView) sub).setTextColor(p.on);
+                        }
+                    }
+                }
+            }
+        }
+        if (changelogCard != null) {
+            changelogCard.setBackground(pill(p.s1, 22));
+            for (int i = 0; i < changelogCard.getChildCount(); i++) {
+                View ch = changelogCard.getChildAt(i);
+                if (ch instanceof TextView) {
+                    TextView tv = (TextView) ch;
+                    if (i == changelogCard.getChildCount() - 1) {
+                        tv.setTextColor(p.onPrimary);
+                        tv.setBackground(pill(p.primary, 99));
+                    } else {
+                        tv.setTextColor(p.on);
+                    }
+                }
+            }
+        }
 
         settingsBtnWrap.setBackground(pill(s2Fill, 99));
         settingsBtnIcon.setIcon(IconView.GEAR, p.on);
@@ -2822,7 +3496,7 @@ public class MainActivity extends Activity {
                 JSONObject obj = new JSONObject(new String(resp, StandardCharsets.UTF_8));
                 String tag = obj.optString("tag_name", "").trim();
                 String html = obj.optString("html_url", "").trim();
-                if (!tag.isEmpty() && isNewerTag(tag, "9.0")) {
+                if (!tag.isEmpty() && isNewerTag(tag, "9.3")) {
                     if (!html.isEmpty()) latestReleaseUrl = html;
                     final String label = "Nueva actualización " + tag + " disponible · Descargar";
                     ui.post(() -> {
@@ -3008,7 +3682,7 @@ public class MainActivity extends Activity {
         if (lyricsModeBadge == null) return;
         if (lyricsSynced) {
             if (currentLyricOffsetMs == 0) {
-                lyricsModeBadge.setText("Sincronizada");
+                lyricsModeBadge.setText(lyricsSyncLabel);
             } else {
                 String sign = currentLyricOffsetMs > 0 ? "+" : "";
                 lyricsModeBadge.setText(String.format(Locale.US, "%s%.1fs", sign, currentLyricOffsetMs / 1000.0));
@@ -3054,26 +3728,85 @@ public class MainActivity extends Activity {
                 lastEnd = m.end();
             }
             String lyricText = row.substring(lastEnd).trim();
-            if (!stamps.isEmpty()) {
+            if (!stamps.isEmpty() && !lyricText.isEmpty()) {
+                if ("♪".equals(lyricText) || "...".equals(lyricText) || "•".equals(lyricText)) {
+                    continue;
+                }
                 for (int st : stamps) {
-                    if (lyricText.isEmpty() || "♪".equals(lyricText) || "...".equals(lyricText)) {
-                        out.add(new LyricLine(st, "•  •  •", true));
-                    } else {
-                        out.add(new LyricLine(st, lyricText, false));
-                    }
+                    out.add(new LyricLine(st, lyricText, false));
                 }
             }
         }
         java.util.Collections.sort(out, (a, b) -> Integer.compare(a.timeMs, b.timeMs));
-        // Trim leading/duplicate consecutive instrumental markers
-        List<LyricLine> cleaned = new ArrayList<>();
-        for (LyricLine ln : out) {
-            if (ln.isBreak && (cleaned.isEmpty() || cleaned.get(cleaned.size() - 1).isBreak)) {
-                continue;
-            }
-            cleaned.add(ln);
+        if (out.isEmpty()) return out;
+        List<LyricLine> withNotes = new ArrayList<>();
+        if (out.get(0).timeMs >= 2600) {
+            withNotes.add(new LyricLine(0, "♫", true));
         }
-        return cleaned;
+        for (int i = 0; i < out.size(); i++) {
+            LyricLine cur = out.get(i);
+            withNotes.add(cur);
+            if (i + 1 < out.size()) {
+                LyricLine nxt = out.get(i + 1);
+                int gap = nxt.timeMs - cur.timeMs;
+                if (gap >= 6800) {
+                    int noteStart = cur.timeMs + Math.min(4400, gap / 2);
+                    if (noteStart < nxt.timeMs - 1400) {
+                        withNotes.add(new LyricLine(noteStart, "♫", true));
+                    }
+                }
+            }
+        }
+        return withNotes;
+    }
+
+    private boolean isUsableSyncedList(List<LyricLine> lines, int trackDurMs) {
+        if (lines == null) return false;
+        int vocalCount = 0;
+        int firstVocalMs = -1;
+        for (LyricLine ln : lines) {
+            if (!ln.isBreak) {
+                vocalCount++;
+                if (firstVocalMs < 0) firstVocalMs = ln.timeMs;
+            }
+        }
+        if (vocalCount < 4 || firstVocalMs < 0 || firstVocalMs > 65000) return false;
+        if (trackDurMs > 15000 && firstVocalMs > Math.round(trackDurMs * 0.55f)) return false;
+        return true;
+    }
+
+    private String buildProportionalLrc(String plainLyrics, int trackDurMs) {
+        if (plainLyrics == null || plainLyrics.trim().isEmpty() || trackDurMs < 15000) return "";
+        String[] rows = plainLyrics.replace("\r\n", "\n").replace("\r", "\n").split("\n");
+        List<String> vocalLines = new ArrayList<>();
+        for (String r : rows) {
+            String t = r.trim();
+            if (!t.isEmpty() && !t.startsWith("[")) {
+                vocalLines.add(t);
+            }
+        }
+        if (vocalLines.size() < 4) return "";
+        int startMs = Math.min(7000, Math.round(trackDurMs * 0.05f));
+        int endMs = Math.max(startMs + 8000, Math.round(trackDurMs * 0.94f));
+        int span = endMs - startMs;
+        long totalWeight = 0L;
+        int[] weights = new int[vocalLines.size()];
+        for (int i = 0; i < vocalLines.size(); i++) {
+            int w = Math.max(8, Math.min(70, vocalLines.get(i).length()));
+            weights[i] = w;
+            totalWeight += w;
+        }
+        StringBuilder sb = new StringBuilder();
+        long acc = 0L;
+        for (int i = 0; i < vocalLines.size(); i++) {
+            int tMs = startMs + (int) Math.round((span * (double) acc) / Math.max(1L, totalWeight));
+            int mins = tMs / 60000;
+            int secs = (tMs % 60000) / 1000;
+            int cs = (tMs % 1000) / 10;
+            sb.append(String.format(Locale.US, "[%02d:%02d.%02d]%s\n", mins, secs, cs, vocalLines.get(i)));
+            acc += weights[i];
+        }
+        return sb.toString().trim();
     }
 
     private void renderLyricsStatus(String message) {
@@ -3104,25 +3837,27 @@ public class MainActivity extends Activity {
             return;
         }
 
-        if (payload.startsWith("@LRC\n")) {
-            String rawLrc = payload.substring(5);
+        int curDurMs = 0;
+        if (mp != null) {
+            try {
+                curDurMs = Math.max(0, mp.getDuration());
+            } catch (Exception ignored) {}
+        }
+
+        boolean isRealLrc = payload.startsWith("@LRC\n");
+        boolean isAutoLrc = payload.startsWith("@AUTO\n");
+        if (isRealLrc || isAutoLrc) {
+            String rawLrc = payload.substring(payload.indexOf('\n') + 1);
             List<LyricLine> parsed = parseLrcLines(rawLrc);
-            if (!parsed.isEmpty()) {
+            if (isUsableSyncedList(parsed, curDurMs)) {
                 lyricsSynced = true;
+                lyricsSyncLabel = isRealLrc ? "Sincronizada" : "Auto-sync";
                 if (lyricsSyncMinusBtn != null) lyricsSyncMinusBtn.setVisibility(View.VISIBLE);
                 if (lyricsSyncPlusBtn != null) lyricsSyncPlusBtn.setVisibility(View.VISIBLE);
                 updateLyricsBadgeLabel();
                 for (int i = 0; i < parsed.size(); i++) {
                     final LyricLine line = parsed.get(i);
-                    TextView tv = new TextView(this);
-                    tv.setText(line.text);
-                    tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, line.isBreak ? 18f : 21f);
-                    tv.setTypeface(Typeface.DEFAULT_BOLD);
-                    tv.setTextColor(Color.parseColor(line.isBreak ? "#66FFFFFF" : "#99FFFFFF"));
-                    tv.setLineSpacing(dp(3), 1.08f);
-                    tv.setPadding(dp(10), dp(line.isBreak ? 6 : 10), dp(10), dp(line.isBreak ? 6 : 10));
-                    tv.setPivotX(0f);
-                    tv.setOnClickListener(v -> {
+                    View.OnClickListener seekClick = v -> {
                         if (mp != null) {
                             try {
                                 mp.seekTo(line.timeMs);
@@ -3130,12 +3865,41 @@ public class MainActivity extends Activity {
                                 updateSyncedLyricsProgress(line.timeMs, Math.max(1, mp.getDuration()));
                             } catch (Exception ignored) {}
                         }
-                    });
+                    };
                     LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
                     lp.setMargins(0, dp(3), 0, dp(3));
-                    lyricsLinesBox.addView(tv, lp);
-                    line.view = tv;
+                    if (line.isBreak) {
+                        LinearLayout noteRow = new LinearLayout(this);
+                        noteRow.setOrientation(LinearLayout.HORIZONTAL);
+                        noteRow.setGravity(Gravity.CENTER_VERTICAL);
+                        noteRow.setPadding(dp(12), dp(8), dp(12), dp(8));
+                        TextView glyph = new TextView(this);
+                        glyph.setText("♫");
+                        glyph.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f);
+                        glyph.setTypeface(Typeface.DEFAULT_BOLD);
+                        glyph.setTextColor(Color.parseColor("#66FFFFFF"));
+                        noteRow.addView(glyph);
+                        noteRow.setOnClickListener(seekClick);
+                        lyricsLinesBox.addView(noteRow, lp);
+                        line.view = noteRow;
+                        line.glyphView = glyph;
+                    } else {
+                        TextView tv = new TextView(this);
+                        float baseSp = lyricSizeMode == 0 ? 18f : (lyricSizeMode == 2 ? 25f : 21f);
+                        tv.setText(line.text);
+                        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, baseSp);
+                        tv.setGravity(lyricAlignCenter ? Gravity.CENTER_HORIZONTAL : Gravity.START);
+                        tv.setTypeface(Typeface.DEFAULT_BOLD);
+                        tv.setTextColor(Color.parseColor("#8CFFFFFF"));
+                        tv.setLineSpacing(dp(3), 1.08f);
+                        tv.setPadding(dp(10), dp(10), dp(10), dp(10));
+                        tv.setPivotX(0f);
+                        tv.setOnClickListener(seekClick);
+                        lyricsLinesBox.addView(tv, lp);
+                        line.view = tv;
+                        line.glyphView = tv;
+                    }
                     activeLyricLines.add(line);
                 }
                 if (lyricsScroll != null) lyricsScroll.scrollTo(0, 0);
@@ -3146,13 +3910,14 @@ public class MainActivity extends Activity {
                 }
                 return;
             }
+            payload = rawLrc.replaceAll("\\[\\d{1,2}:\\d{2}(?:\\.\\d{1,3})?\\]\\s*", "").trim();
         }
 
         lyricsSynced = false;
         if (lyricsSyncMinusBtn != null) lyricsSyncMinusBtn.setVisibility(View.GONE);
         if (lyricsSyncPlusBtn != null) lyricsSyncPlusBtn.setVisibility(View.GONE);
-        if (lyricsModeBadge != null) lyricsModeBadge.setText("Letras.com");
-        if (lyricsRhythmDots != null) lyricsRhythmDots.setVisibility(View.VISIBLE);
+        if (lyricsModeBadge != null) lyricsModeBadge.setText("Letra");
+        if (lyricsRhythmDots != null) lyricsRhythmDots.setVisibility(View.GONE);
         String[] rows = payload.replace("\r\n", "\n").replace("\r", "\n").split("\n");
         for (String row : rows) {
             String trimmed = row.trim();
@@ -3162,8 +3927,10 @@ public class MainActivity extends Activity {
                 continue;
             }
             TextView tv = new TextView(this);
+            float plainSp = lyricSizeMode == 0 ? 17.5f : (lyricSizeMode == 2 ? 24f : 20.5f);
             tv.setText(trimmed);
-            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20.5f);
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, plainSp);
+            tv.setGravity(lyricAlignCenter ? Gravity.CENTER_HORIZONTAL : Gravity.START);
             tv.setTypeface(Typeface.DEFAULT_BOLD);
             tv.setTextColor(Color.parseColor("#EBFFFFFF"));
             tv.setLineSpacing(dp(4), 1.10f);
@@ -3172,6 +3939,27 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         }
         if (lyricsScroll != null) lyricsScroll.scrollTo(0, 0);
+    }
+
+    private void stepActiveMusicalNote() {
+        if (lyricsPanel == null || lyricsPanel.getVisibility() != View.VISIBLE || !lyricsSynced) return;
+        if (lastActiveLyricIdx < 0 || lastActiveLyricIdx >= activeLyricLines.size()) return;
+        LyricLine cur = activeLyricLines.get(lastActiveLyricIdx);
+        if (!cur.isBreak || cur.glyphView == null) return;
+        TextView glyph = cur.glyphView;
+        if (!isPlaying) {
+            glyph.setRotation(0f);
+            glyph.setTranslationY(0f);
+            return;
+        }
+        noteAnimPhase += 0.18f;
+        float sway = (float) Math.sin(noteAnimPhase) * 11f;
+        float bob = -Math.abs((float) Math.sin(noteAnimPhase * 1.15f)) * dp(5);
+        float pulse = 1.08f + 0.14f * (((float) Math.sin(noteAnimPhase * 2.0f) + 1f) * 0.5f);
+        glyph.setRotation(sway);
+        glyph.setTranslationY(bob);
+        glyph.setScaleX(pulse);
+        glyph.setScaleY(pulse);
     }
 
     private void updateSyncedLyricsProgress(int posMs, int durMs) {
@@ -3190,9 +3978,10 @@ public class MainActivity extends Activity {
                 }
             }
         }
-        if (!lyricsSynced || activeLyricLines.isEmpty()) return;
+        if (!lyricsSynced || activeLyricLines.isEmpty()) {
+            return;
+        }
 
-        // Wait until exact line timestamp (+ user offset) so lyrics never jump ahead early
         int activeIdx = -1;
         for (int i = 0; i < activeLyricLines.size(); i++) {
             int lineStart = activeLyricLines.get(i).timeMs + currentLyricOffsetMs;
@@ -3203,54 +3992,47 @@ public class MainActivity extends Activity {
             }
         }
 
-        // Show pulsing 3-dot rhythm indicator during intro, LRC breaks, or long instrumental gaps
-        boolean showBeatDots = false;
-        if (activeIdx < 0) {
-            showBeatDots = true;
-        } else {
-            LyricLine cur = activeLyricLines.get(activeIdx);
-            if (cur.isBreak) {
-                showBeatDots = true;
-            } else if (activeIdx + 1 < activeLyricLines.size()) {
-                int curStart = cur.timeMs + currentLyricOffsetMs;
-                int nextStart = activeLyricLines.get(activeIdx + 1).timeMs + currentLyricOffsetMs;
-                if ((nextStart - curStart) >= 5200 && (posMs - curStart) >= 3200 && (nextStart - posMs) >= 900) {
-                    showBeatDots = true;
-                }
-            } else if ((durMs - posMs) >= 3000 && (posMs - (cur.timeMs + currentLyricOffsetMs)) >= 4200) {
-                showBeatDots = true;
-            }
-        }
-        if (lyricsRhythmDots != null) {
-            int wantVis = showBeatDots ? View.VISIBLE : View.GONE;
-            if (lyricsRhythmDots.getVisibility() != wantVis) {
-                lyricsRhythmDots.setVisibility(wantVis);
-            }
-        }
-
         if (activeIdx == lastActiveLyricIdx) return;
         lastActiveLyricIdx = activeIdx;
         for (int i = 0; i < activeLyricLines.size(); i++) {
-            TextView tv = activeLyricLines.get(i).view;
-            if (tv == null) continue;
-            if (i == activeIdx) {
-                tv.setTextColor(Color.WHITE);
-                tv.setBackground(pill(Color.parseColor("#1FFFFFFF"), 12));
-                tv.animate().scaleX(1.03f).scaleY(1.03f).alpha(1f).setDuration(220).start();
+            LyricLine item = activeLyricLines.get(i);
+            View container = item.view;
+            TextView gv = item.glyphView;
+            if (container == null || gv == null) continue;
+            if (item.isBreak) {
+                container.setBackground(i == activeIdx ? pill(Color.parseColor("#24FFFFFF"), 12) : null);
+                gv.setTextColor(Color.parseColor(i == activeIdx ? "#FFFFFFFF" : "#66FFFFFF"));
+                gv.setTextSize(TypedValue.COMPLEX_UNIT_SP, i == activeIdx ? 26f : 19f);
+                if (i != activeIdx) {
+                    gv.setRotation(0f);
+                    gv.setTranslationY(0f);
+                    gv.setScaleX(1f);
+                    gv.setScaleY(1f);
+                }
+            } else if (i == activeIdx) {
+                item.lastLitChars = -1;
+                gv.setText(item.text);
+                gv.setTextColor(Color.WHITE);
+                container.setBackground(pill(Color.parseColor("#1DFFFFFF"), 12));
+                gv.animate().scaleX(1.03f).scaleY(1.03f).alpha(1f).setDuration(200).start();
             } else if (i < activeIdx) {
-                tv.setTextColor(Color.parseColor("#5CFFFFFF"));
-                tv.setBackground(null);
-                tv.animate().scaleX(1f).scaleY(1f).alpha(0.68f).setDuration(220).start();
+                item.lastLitChars = -1;
+                gv.setText(item.text);
+                gv.setTextColor(Color.parseColor("#66FFFFFF"));
+                container.setBackground(null);
+                gv.animate().scaleX(1f).scaleY(1f).alpha(0.70f).setDuration(200).start();
             } else {
-                tv.setTextColor(Color.parseColor("#A8FFFFFF"));
-                tv.setBackground(null);
-                tv.animate().scaleX(1f).scaleY(1f).alpha(0.88f).setDuration(220).start();
+                item.lastLitChars = -1;
+                gv.setText(item.text);
+                gv.setTextColor(Color.parseColor("#9CFFFFFF"));
+                container.setBackground(null);
+                gv.animate().scaleX(1f).scaleY(1f).alpha(0.86f).setDuration(200).start();
             }
         }
         if (activeIdx >= 0 && lyricsScroll != null && (System.currentTimeMillis() - lastUserLyricTouchMs) > 3800L) {
-            TextView activeTv = activeLyricLines.get(activeIdx).view;
-            if (activeTv != null) {
-                int targetY = Math.max(0, activeTv.getTop() - (lyricsScroll.getHeight() / 3));
+            View activeV = activeLyricLines.get(activeIdx).view;
+            if (activeV != null) {
+                int targetY = Math.max(0, activeV.getTop() - (lyricsScroll.getHeight() / 3));
                 lyricsScroll.smoothScrollTo(0, targetY);
             }
         }
@@ -3279,14 +4061,15 @@ public class MainActivity extends Activity {
                 }
             } catch (Exception ignored) {}
         }
-        double trackSecsTmp = -1d;
+        int durMsTmp = 0;
         if (mp != null) {
             try {
                 int d = mp.getDuration();
-                if (d > 5000) trackSecsTmp = d / 1000.0d;
+                if (d > 5000) durMsTmp = d;
             } catch (Exception ignored) {}
         }
-        final double targetSecs = trackSecsTmp;
+        final int targetDurMs = durMsTmp;
+        final double targetSecs = targetDurMs > 5000 ? (targetDurMs / 1000.0d) : -1d;
         ui.post(() -> renderLyricsStatus("Buscando letra sincronizada..."));
         netPool.execute(() -> {
             String[] pair = resolveSearchPair(t);
@@ -3294,8 +4077,30 @@ public class MainActivity extends Activity {
             String qa = pair[1];
             String payload = "";
 
-            // 1. Pick the LRCLIB syncedLyrics candidate whose duration best matches this audio file
             if (!qt.isEmpty()) {
+                if (!qa.isEmpty()) {
+                    try {
+                        String exactGet = "https://lrclib.net/api/get?track_name="
+                            + URLEncoder.encode(qt, "UTF-8")
+                            + "&artist_name=" + URLEncoder.encode(qa, "UTF-8")
+                            + (targetSecs > 5d ? ("&duration=" + Math.round(targetSecs)) : "");
+                        byte[] exResp = httpGetBytes(exactGet, 512 * 1024);
+                        if (exResp != null) {
+                            JSONObject exObj = new JSONObject(new String(exResp, StandardCharsets.UTF_8));
+                            if (!exObj.isNull("syncedLyrics")) {
+                                String exSync = exObj.optString("syncedLyrics", "").trim();
+                                if (!exSync.isEmpty() && !"null".equals(exSync) && exSync.contains("[")) {
+                                    List<LyricLine> check = parseLrcLines(exSync);
+                                    if (isUsableSyncedList(check, targetDurMs)) {
+                                        payload = "@LRC\n" + exSync;
+                                    }
+                                }
+                            }
+                        }
+                    } catch (Exception ignored) {}
+                }
+            }
+            if (payload.isEmpty() && !qt.isEmpty()) {
                 String[] lrcQueries = !qa.isEmpty()
                     ? new String[]{(qt + " " + qa).trim(), qt}
                     : new String[]{qt};
@@ -3312,6 +4117,8 @@ public class MainActivity extends Activity {
                                 if (!item.isNull("syncedLyrics")) {
                                     String synced = item.optString("syncedLyrics", "").trim();
                                     if (!synced.isEmpty() && !"null".equals(synced) && synced.contains("[")) {
+                                        List<LyricLine> check = parseLrcLines(synced);
+                                        if (!isUsableSyncedList(check, targetDurMs)) continue;
                                         double itemDur = item.optDouble("duration", -1d);
                                         double diff = (targetSecs > 0d && itemDur > 0d)
                                             ? Math.abs(targetSecs - itemDur)
@@ -3332,21 +4139,16 @@ public class MainActivity extends Activity {
                 }
             }
 
-            // 2. Fallback to Letras.com (https://www.letras.com/)
+            String plainFound = "";
             if (payload.isEmpty()) {
-                String letrasText = fetchFromLetrasCom(qt, qa);
-                if (!letrasText.isEmpty()) {
-                    payload = letrasText;
-                }
+                plainFound = fetchFromLetrasCom(qt, qa);
             }
-
-            // 3. Fallback to LRCLIB plain lyrics & Lyrics.ovh
-            if (payload.isEmpty() && !qt.isEmpty()) {
+            if (payload.isEmpty() && plainFound.isEmpty() && !qt.isEmpty()) {
                 String[] lrcQueries = !qa.isEmpty()
                     ? new String[]{(qt + " " + qa).trim(), qt}
                     : new String[]{qt};
                 for (String lq : lrcQueries) {
-                    if (!payload.isEmpty()) break;
+                    if (!plainFound.isEmpty()) break;
                     try {
                         String searchUrl = "https://lrclib.net/api/search?q=" + URLEncoder.encode(lq, "UTF-8");
                         byte[] rawResp = httpGetBytes(searchUrl, 512 * 1024);
@@ -3355,7 +4157,7 @@ public class MainActivity extends Activity {
                             for (int i = 0; i < arr.length(); i++) {
                                 String cand = formatLyricsText(arr.getJSONObject(i));
                                 if (!cand.isEmpty()) {
-                                    payload = cand;
+                                    plainFound = cand;
                                     break;
                                 }
                             }
@@ -3363,7 +4165,7 @@ public class MainActivity extends Activity {
                     } catch (Exception ignored) {}
                 }
             }
-            if (payload.isEmpty() && !qt.isEmpty() && !qa.isEmpty()) {
+            if (payload.isEmpty() && plainFound.isEmpty() && !qt.isEmpty() && !qa.isEmpty()) {
                 try {
                     String ovhUrl = "https://api.lyrics.ovh/v1/"
                         + URLEncoder.encode(qa, "UTF-8").replace("+", "%20")
@@ -3372,9 +4174,12 @@ public class MainActivity extends Activity {
                     if (ovhResp != null) {
                         JSONObject obj = new JSONObject(new String(ovhResp, StandardCharsets.UTF_8));
                         String cand = formatLyricsText(obj);
-                        if (!cand.isEmpty()) payload = cand;
+                        if (!cand.isEmpty()) plainFound = cand;
                     }
                 } catch (Exception ignored) {}
+            }
+            if (payload.isEmpty() && !plainFound.isEmpty()) {
+                payload = plainFound;
             }
 
             final String finalPayload = payload;
@@ -3393,6 +4198,463 @@ public class MainActivity extends Activity {
                 }
             });
         });
+    }
+
+    private void openMp4Library() {
+        if (Build.VERSION.SDK_INT >= 33
+            && checkSelfPermission(Manifest.permission.READ_MEDIA_VIDEO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.READ_MEDIA_VIDEO}, 11);
+        }
+        mp4LibraryView.setVisibility(View.VISIBLE);
+        populateMp4Library();
+        applyPalette();
+    }
+
+    private void openOnlineSearchBeta() {
+        onlineSearchView.setVisibility(View.VISIBLE);
+        applyPalette();
+        if (onlineResultsBox != null && onlineResultsBox.getChildCount() == 0) {
+            runOnlineMusicSearch("");
+        }
+    }
+
+    private void closeOnlineSearchBeta() {
+        if (onlineSearchView != null) {
+            onlineSearchView.setVisibility(View.GONE);
+        }
+    }
+
+    private void runOnlineMusicSearch(final String query) {
+        if (onlineResultsBox == null) return;
+        Palette p = palettes[themeIdx];
+        onlineResultsBox.removeAllViews();
+        TextView loading = new TextView(this);
+        loading.setText(query.isEmpty() ? "Cargando populares (Beta)..." : "Buscando «" + query + "»...");
+        loading.setTextColor(p.muted);
+        loading.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        loading.setPadding(dp(8), dp(18), dp(8), dp(12));
+        onlineResultsBox.addView(loading);
+
+        netPool.execute(() -> {
+            List<OnlineTrack> audiusHits = new ArrayList<>();
+            List<OnlineTrack> catalogHits = new ArrayList<>();
+            try {
+                String endpoint = query.isEmpty()
+                    ? "https://api.audius.co/v1/tracks/trending?limit=15&app_name=OndaPlayer"
+                    : "https://api.audius.co/v1/tracks/search?limit=25&app_name=OndaPlayer&query="
+                        + URLEncoder.encode(query, "UTF-8");
+                byte[] resp = httpGetBytes(endpoint, 1024 * 1024);
+                if (resp != null) {
+                    JSONObject obj = new JSONObject(new String(resp, StandardCharsets.UTF_8));
+                    JSONArray data = obj.optJSONArray("data");
+                    if (data != null) {
+                        for (int i = 0; i < data.length(); i++) {
+                            JSONObject item = data.getJSONObject(i);
+                            String id = item.optString("id", "").trim();
+                            String title = item.optString("title", "").trim();
+                            if (id.isEmpty() || title.isEmpty()) continue;
+                            JSONObject user = item.optJSONObject("user");
+                            String artist = user != null ? user.optString("name", "Artista").trim() : "Artista";
+                            int dur = item.optInt("duration", 0);
+                            long plays = item.optLong("play_count", 0L);
+                            audiusHits.add(new OnlineTrack(id, title, artist, dur, plays, ""));
+                        }
+                    }
+                }
+            } catch (Exception ignored) {}
+
+            // Rank by real popularity (play_count) so original popular uploads surface above random low-play covers
+            if (!query.isEmpty() && audiusHits.size() > 1) {
+                java.util.Collections.sort(audiusHits, (a, b) -> Long.compare(b.playCount, a.playCount));
+            }
+            if (audiusHits.size() > 10) {
+                audiusHits = new ArrayList<>(audiusHits.subList(0, 10));
+            }
+
+            // Also surface exact official releases from iTunes catalog with link-out (non-DRM-circumventing)
+            if (!query.isEmpty()) {
+                try {
+                    String itUrl = "https://itunes.apple.com/search?media=music&entity=song&limit=6&term="
+                        + URLEncoder.encode(query, "UTF-8");
+                    byte[] itResp = httpGetBytes(itUrl, 512 * 1024);
+                    if (itResp != null) {
+                        JSONObject obj = new JSONObject(new String(itResp, StandardCharsets.UTF_8));
+                        JSONArray results = obj.optJSONArray("results");
+                        if (results != null) {
+                            for (int i = 0; i < results.length(); i++) {
+                                JSONObject it = results.getJSONObject(i);
+                                String title = it.optString("trackName", "").trim();
+                                String artist = it.optString("artistName", "").trim();
+                                String viewUrl = it.optString("trackViewUrl", "").trim();
+                                int durSecs = Math.max(0, it.optInt("trackTimeMillis", 0) / 1000);
+                                if (!title.isEmpty() && !viewUrl.isEmpty() && !"null".equals(viewUrl)) {
+                                    catalogHits.add(new OnlineTrack("", title, artist, durSecs, 0L, viewUrl));
+                                }
+                            }
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }
+
+            final List<OnlineTrack> combined = new ArrayList<>();
+            combined.addAll(catalogHits);
+            combined.addAll(audiusHits);
+
+            ui.post(() -> {
+                if (onlineResultsBox == null) return;
+                onlineResultsBox.removeAllViews();
+                Palette pal = palettes[themeIdx];
+                if (combined.isEmpty()) {
+                    TextView none = new TextView(this);
+                    none.setText("Sin resultados para esta búsqueda. Prueba con otro título o artista.");
+                    none.setTextColor(pal.muted);
+                    none.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+                    none.setPadding(dp(8), dp(18), dp(8), dp(12));
+                    onlineResultsBox.addView(none);
+                    return;
+                }
+                for (final OnlineTrack ot : combined) {
+                    LinearLayout row = new LinearLayout(this);
+                    row.setOrientation(LinearLayout.HORIZONTAL);
+                    row.setGravity(Gravity.CENTER_VERTICAL);
+                    row.setPadding(dp(14), dp(12), dp(12), dp(12));
+                    row.setBackground(pill(pal.s1, 16));
+
+                    LinearLayout meta = new LinearLayout(this);
+                    meta.setOrientation(LinearLayout.VERTICAL);
+                    meta.setPadding(0, 0, dp(10), 0);
+                    TextView tTv = new TextView(this);
+                    tTv.setText(ot.title);
+                    tTv.setTextColor(pal.on);
+                    tTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+                    tTv.setTypeface(Typeface.DEFAULT_BOLD);
+                    tTv.setSingleLine(true);
+                    tTv.setEllipsize(TextUtils.TruncateAt.END);
+                    meta.addView(tTv);
+
+                    boolean isExternal = !ot.externalUrl.isEmpty();
+                    String tag = isExternal ? "Oficial" : "Audius MP3";
+                    String sub = ot.durationSecs > 0
+                        ? (ot.artist + " · " + tag + " · " + fmt(ot.durationSecs * 1000L))
+                        : (ot.artist + " · " + tag);
+                    TextView aTv = new TextView(this);
+                    aTv.setText(sub);
+                    aTv.setTextColor(pal.muted);
+                    aTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+                    aTv.setSingleLine(true);
+                    aTv.setEllipsize(TextUtils.TruncateAt.END);
+                    meta.addView(aTv);
+                    row.addView(meta, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                    final TextView actionBtn = makePillBtn(isExternal ? "Abrir" : "Descargar", 12, 7, 11f);
+                    if (isExternal) {
+                        actionBtn.setTextColor(pal.primary);
+                        actionBtn.setBackground(pill(pal.container, 99));
+                        actionBtn.setOnClickListener(v -> {
+                            try {
+                                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(ot.externalUrl)));
+                            } catch (Exception ignored) {}
+                        });
+                    } else {
+                        actionBtn.setTextColor(pal.onPrimary);
+                        actionBtn.setBackground(pill(pal.primary, 99));
+                        actionBtn.setOnClickListener(v -> downloadOnlineTrack(ot, actionBtn));
+                    }
+                    row.addView(actionBtn);
+
+                    LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    rLp.setMargins(0, 0, 0, dp(8));
+                    onlineResultsBox.addView(row, rLp);
+                }
+            });
+        });
+    }
+
+    private void openDrawerMenu() {
+        if (drawerBackdrop == null || drawerPanel == null) return;
+        applyPalette();
+        drawerBackdrop.setVisibility(View.VISIBLE);
+        drawerPanel.setTranslationX(-dp(270));
+        drawerPanel.animate().translationX(0f).setDuration(220).setInterpolator(new DecelerateInterpolator()).start();
+    }
+
+    private void closeDrawerMenu() {
+        if (drawerBackdrop == null || drawerPanel == null) return;
+        drawerPanel.animate().translationX(-dp(270)).setDuration(180).withEndAction(() -> {
+            drawerBackdrop.setVisibility(View.GONE);
+            drawerPanel.setTranslationX(0f);
+        }).start();
+    }
+
+    private void showChangelogModal() {
+        if (changelogOverlay == null) return;
+        if (prefs != null) {
+            prefs.edit().putString("seen_changelog_ver", "Definitive Update").apply();
+        }
+        applyPalette();
+        changelogOverlay.setVisibility(View.VISIBLE);
+    }
+
+    private void closeChangelogModal() {
+        if (changelogOverlay != null) {
+            changelogOverlay.setVisibility(View.GONE);
+        }
+    }
+
+    private void downloadOnlineTrack(final OnlineTrack ot, final TextView btn) {
+        if (ot == null || btn == null) return;
+        btn.setEnabled(false);
+        btn.setText("Bajando...");
+        netPool.execute(() -> {
+            boolean ok = false;
+            try {
+                String encId = URLEncoder.encode(ot.id, "UTF-8");
+                String[] candidates = new String[]{
+                    "https://api.audius.co/v1/tracks/" + encId + "/download?app_name=OndaPlayer",
+                    "https://api.audius.co/v1/tracks/" + encId + "/stream?app_name=OndaPlayer"
+                };
+                byte[] audioBytes = null;
+                for (String u : candidates) {
+                    byte[] attempt = httpGetBytes(u, 45 * 1024 * 1024);
+                    if (attempt != null && attempt.length > 8192) {
+                        audioBytes = attempt;
+                        break;
+                    }
+                }
+                if (audioBytes != null) {
+                    String safeBase = (ot.artist + " - " + ot.title)
+                        .replaceAll("[^\\p{L}\\p{N} ._\\-]+", " ")
+                        .replaceAll("\\s+", " ")
+                        .trim();
+                    if (safeBase.length() > 76) safeBase = safeBase.substring(0, 76).trim();
+                    if (safeBase.isEmpty()) safeBase = "onda_" + ot.id;
+                    String fileName = safeBase + ".mp3";
+
+                    if (Build.VERSION.SDK_INT >= 29) {
+                        try {
+                            ContentValues cv = new ContentValues();
+                            cv.put(MediaStore.MediaColumns.DISPLAY_NAME, fileName);
+                            cv.put(MediaStore.MediaColumns.MIME_TYPE, "audio/mpeg");
+                            cv.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_MUSIC + "/Onda");
+                            cv.put(MediaStore.Audio.Media.IS_MUSIC, 1);
+                            cv.put(MediaStore.MediaColumns.IS_PENDING, 1);
+                            Uri inserted = getContentResolver().insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, cv);
+                            if (inserted != null) {
+                                try (java.io.OutputStream os = getContentResolver().openOutputStream(inserted)) {
+                                    if (os != null) {
+                                        os.write(audioBytes);
+                                        os.flush();
+                                        ok = true;
+                                    }
+                                }
+                                ContentValues doneCv = new ContentValues();
+                                doneCv.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                                getContentResolver().update(inserted, doneCv, null, null);
+                                if (ok) {
+                                    ui.postDelayed(this::loadDeviceMusic, 350);
+                                }
+                            }
+                        } catch (Exception ignored) {
+                            ok = false;
+                        }
+                    }
+
+                    if (!ok) {
+                        File dir = getExternalFilesDir(Environment.DIRECTORY_MUSIC);
+                        if (dir == null) dir = getFilesDir();
+                        File sub = new File(dir, "Onda");
+                        if (!sub.exists()) sub.mkdirs();
+                        File outFile = new File(sub, fileName);
+                        try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                            fos.write(audioBytes);
+                        }
+                        ok = outFile.exists() && outFile.length() > 8192;
+                        if (ok) {
+                            MediaScannerConnection.scanFile(
+                                this,
+                                new String[]{outFile.getAbsolutePath()},
+                                new String[]{"audio/mpeg"},
+                                (path, scannedUri) -> ui.postDelayed(this::loadDeviceMusic, 400)
+                            );
+                        }
+                    }
+                }
+            } catch (Exception ignored) {}
+            final boolean done = ok;
+            ui.post(() -> {
+                btn.setText(done ? "Guardada" : "No disponible");
+                btn.setEnabled(!done);
+            });
+        });
+    }
+
+    private void closeMp4Library() {
+        if (mp4LibraryView != null) {
+            mp4LibraryView.setVisibility(View.GONE);
+        }
+    }
+
+    private void populateMp4Library() {
+        if (mp4ListBox == null) return;
+        mp4ListBox.removeAllViews();
+        Palette p = palettes[themeIdx];
+        List<VideoItem> videos = new ArrayList<>();
+        try {
+            Uri uri = MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
+            String[] proj = new String[]{
+                MediaStore.Video.Media._ID,
+                MediaStore.Video.Media.DISPLAY_NAME,
+                MediaStore.Video.Media.DURATION
+            };
+            try (Cursor c = getContentResolver().query(uri, proj, null, null, MediaStore.Video.Media.DATE_MODIFIED + " DESC")) {
+                if (c != null) {
+                    while (c.moveToNext()) {
+                        long id = c.getLong(0);
+                        String name = c.getString(1);
+                        long dur = c.getLong(2);
+                        if (name == null || name.trim().isEmpty()) name = "Video #" + id;
+                        Uri itemUri = ContentUris.withAppendedId(uri, id);
+                        videos.add(new VideoItem(itemUri, name, dur));
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+
+        if (videos.isEmpty()) {
+            TextView empty = new TextView(this);
+            empty.setText("No se encontraron videos todavía. Pulsa «Elegir MP4» arriba para abrir cualquier archivo.");
+            empty.setTextColor(p.muted);
+            empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+            empty.setPadding(dp(8), dp(24), dp(8), dp(12));
+            mp4ListBox.addView(empty);
+            return;
+        }
+        for (VideoItem item : videos) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(14), dp(12), dp(14), dp(12));
+            row.setBackground(pill(p.s1, 16));
+
+            TextView badge = makePillBtn("MP4", 8, 5, 10f);
+            badge.setTextColor(p.onPrimary);
+            badge.setBackground(pill(p.primary, 10));
+            row.addView(badge);
+
+            LinearLayout meta = new LinearLayout(this);
+            meta.setOrientation(LinearLayout.VERTICAL);
+            meta.setPadding(dp(12), 0, dp(8), 0);
+            TextView titleTv = new TextView(this);
+            titleTv.setText(item.title);
+            titleTv.setTextColor(p.on);
+            titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+            titleTv.setTypeface(Typeface.DEFAULT_BOLD);
+            titleTv.setSingleLine(true);
+            titleTv.setEllipsize(TextUtils.TruncateAt.END);
+            meta.addView(titleTv);
+            if (item.durationMs > 0) {
+                TextView durTv = new TextView(this);
+                durTv.setText(fmt(item.durationMs));
+                durTv.setTextColor(p.muted);
+                durTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+                meta.addView(durTv);
+            }
+            row.addView(meta, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            row.setOnClickListener(v -> playMp4Video(item.uri, item.title));
+
+            LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rLp.setMargins(0, 0, 0, dp(8));
+            mp4ListBox.addView(row, rLp);
+        }
+    }
+
+    private void playMp4Video(Uri uri, String title) {
+        if (uri == null || videoPlayerOverlay == null || videoView == null) return;
+        if (mp != null && isPlaying) {
+            togglePlayPause();
+        }
+        videoControlsVisible = true;
+        if (videoHudTop != null) videoHudTop.setVisibility(View.VISIBLE);
+        if (videoHudBottom != null) videoHudBottom.setVisibility(View.VISIBLE);
+        if (videoTitleTv != null) videoTitleTv.setText(title == null ? "Video MP4" : title);
+        videoPlayerOverlay.setVisibility(View.VISIBLE);
+        try {
+            videoView.setVideoURI(uri);
+            videoView.setOnPreparedListener(player -> {
+                player.setLooping(false);
+                player.setOnSeekCompleteListener(mpSeek -> {
+                    videoSeekHoldUntilMs = 0L;
+                    ui.post(this::updateVideoPlayerProgress);
+                });
+                videoSeekHoldUntilMs = 0L;
+                videoScrubbing = false;
+                videoView.start();
+                if (videoPlayIcon != null) videoPlayIcon.setIcon(IconView.PAUSE, Color.BLACK);
+                PlaybackService.syncNotification(
+                    this,
+                    title == null ? "Video MP4" : title,
+                    "Video local",
+                    "Onda MP4",
+                    "video/mp4",
+                    Math.max(0, player.getDuration()),
+                    Math.max(0, player.getCurrentPosition()),
+                    true,
+                    null
+                );
+                updateVideoPlayerProgress();
+            });
+            videoView.setOnCompletionListener(player -> {
+                if (videoPlayIcon != null) videoPlayIcon.setIcon(IconView.PLAY, Color.BLACK);
+            });
+        } catch (Exception ignored) {}
+    }
+
+    private void renderVideoBarAt(int posMs, int durMs) {
+        int safeDur = Math.max(1, durMs);
+        int safePos = Math.max(0, Math.min(safeDur, posMs));
+        if (videoCurTimeTv != null) videoCurTimeTv.setText(fmt(safePos));
+        if (videoTotTimeTv != null) videoTotTimeTv.setText(fmt(safeDur));
+        if (videoProgFill != null && videoProgFill.getParent() instanceof View) {
+            int fullW = ((View) videoProgFill.getParent()).getWidth();
+            if (fullW > 0) {
+                int w = Math.max(0, Math.min(fullW, Math.round((fullW * (float) safePos) / (float) safeDur)));
+                ViewGroup.LayoutParams lp = videoProgFill.getLayoutParams();
+                if (lp.width != w) {
+                    lp.width = w;
+                    videoProgFill.setLayoutParams(lp);
+                }
+                if (videoProgThumb != null) {
+                    int thumbHalf = videoProgThumb.getWidth() > 0 ? (videoProgThumb.getWidth() / 2) : dp(7);
+                    float tx = Math.max(0f, Math.min(fullW - thumbHalf * 2f, w - thumbHalf));
+                    videoProgThumb.setTranslationX(tx);
+                }
+            }
+        }
+    }
+
+    private void updateVideoPlayerProgress() {
+        if (videoPlayerOverlay == null || videoPlayerOverlay.getVisibility() != View.VISIBLE || videoView == null) {
+            return;
+        }
+        if (videoScrubbing) return;
+        try {
+            int dur = Math.max(1, videoView.getDuration());
+            if (System.currentTimeMillis() < videoSeekHoldUntilMs) {
+                renderVideoBarAt(videoSeekTargetMs, dur);
+                return;
+            }
+            int pos = Math.max(0, videoView.getCurrentPosition());
+            renderVideoBarAt(pos, dur);
+        } catch (Exception ignored) {}
+    }
+
+    private void closeVideoPlayer() {
+        try {
+            if (videoView != null) videoView.stopPlayback();
+        } catch (Exception ignored) {}
+        if (videoPlayerOverlay != null) videoPlayerOverlay.setVisibility(View.GONE);
     }
 
     private void toggleLyricsPanel() {
@@ -3430,6 +4692,26 @@ public class MainActivity extends Activity {
     @Override
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
+        if (changelogOverlay != null && changelogOverlay.getVisibility() == View.VISIBLE) {
+            closeChangelogModal();
+            return;
+        }
+        if (drawerBackdrop != null && drawerBackdrop.getVisibility() == View.VISIBLE) {
+            closeDrawerMenu();
+            return;
+        }
+        if (videoPlayerOverlay != null && videoPlayerOverlay.getVisibility() == View.VISIBLE) {
+            closeVideoPlayer();
+            return;
+        }
+        if (mp4LibraryView != null && mp4LibraryView.getVisibility() == View.VISIBLE) {
+            closeMp4Library();
+            return;
+        }
+        if (onlineSearchView != null && onlineSearchView.getVisibility() == View.VISIBLE) {
+            closeOnlineSearchBeta();
+            return;
+        }
         if (lyricsPanel != null && lyricsPanel.getVisibility() == View.VISIBLE) {
             toggleLyricsPanel();
             return;
@@ -3437,11 +4719,66 @@ public class MainActivity extends Activity {
         super.onBackPressed();
     }
 
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleIncomingMediaIntent(intent);
+    }
+
+    private void handleIncomingMediaIntent(Intent intent) {
+        if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction())) return;
+        Uri data = intent.getData();
+        if (data == null) return;
+        String mime = intent.getType();
+        if (mime == null) {
+            try { mime = getContentResolver().getType(data); } catch (Exception ignored) {}
+        }
+        String lowerPath = data.toString().toLowerCase(Locale.ROOT);
+        String name = data.getLastPathSegment();
+        if (name == null || name.trim().isEmpty()) name = "Archivo multimedia";
+        if ((mime != null && mime.startsWith("video/")) || lowerPath.endsWith(".mp4") || lowerPath.endsWith(".mkv") || lowerPath.endsWith(".webm")) {
+            final String vTitle = name;
+            ui.post(() -> playMp4Video(data, vTitle));
+        } else {
+            Track extTrack = new Track();
+            extTrack.id = Math.abs((long) data.toString().hashCode()) + 900000000L;
+            extTrack.uri = data;
+            extTrack.filePath = data.toString();
+            extTrack.folderKey = "ext";
+            extTrack.folderLabel = "Externo";
+            extTrack.title = name.replaceFirst("(?i)\\.(mp3|m4a|flac|ogg|wav|aac)$", "");
+            extTrack.artist = "Archivo MP3";
+            extTrack.album = "Onda";
+            extTrack.durationMs = 0L;
+            ui.post(() -> playTrack(extTrack, true));
+        }
+    }
+
     private void pushMediaNotification() {
         if (currentTrack == null) return;
         Bitmap art = thumbCache.get(currentTrack.id);
         if (art == null) art = fullArtCache.get(currentTrack.id);
-        PlaybackService.syncNotification(this, currentTrack.title, currentTrack.artist, isPlaying, art);
+        long dur = currentTrack.durationMs;
+        long pos = 0L;
+        try {
+            if (mp != null) {
+                int d = mp.getDuration();
+                if (d > 0) dur = d;
+                pos = Math.max(0, mp.getCurrentPosition());
+            }
+        } catch (Exception ignored) {}
+        PlaybackService.syncNotification(
+            this,
+            currentTrack.title,
+            currentTrack.artist,
+            currentTrack.album,
+            "audio/mpeg",
+            dur,
+            pos,
+            isPlaying,
+            art
+        );
     }
 
     private void playTrack(Track t, boolean openScreen) {
