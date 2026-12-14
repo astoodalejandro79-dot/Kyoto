@@ -1,0 +1,2299 @@
+package com.onda.player;
+
+import android.Manifest;
+import android.app.Activity;
+import android.content.ContentResolver;
+import android.content.ContentUris;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.database.Cursor;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Matrix;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RadialGradient;
+import android.graphics.Rect;
+import android.graphics.RectF;
+import android.graphics.Shader;
+import android.graphics.SweepGradient;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.media.MediaMetadataRetriever;
+import android.media.MediaPlayer;
+import android.media.PlaybackParams;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.ParcelFileDescriptor;
+import android.provider.DocumentsContract;
+import android.provider.MediaStore;
+import android.text.Editable;
+import android.text.TextUtils;
+import android.text.TextWatcher;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.Window;
+import android.view.animation.OvershootInterpolator;
+import android.widget.BaseAdapter;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ListView;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Random;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+public class MainActivity extends Activity {
+    private static final int REQ_PICK_COVER = 42;
+    private static final int REQ_PICK_FOLDER = 43;
+    private static final int REQ_PICK_BG = 44;
+    private static boolean rustReady = false;
+
+    static {
+        try {
+            System.loadLibrary("onda");
+            rustReady = true;
+        } catch (Throwable ignored) {}
+    }
+
+    private static native int extractEmbeddedCover(String audioPath, String outPath);
+    private static native int extractEmbeddedCoverFd(int fd, String outPath);
+
+    static class Track {
+        long id;
+        Uri uri;
+        String filePath;
+        String folderKey;
+        String folderLabel;
+        String title;
+        String artist;
+        String album;
+        long durationMs;
+    }
+
+    static class Palette {
+        String name;
+        int bg, s1, s2, s3, on, muted, primary, onPrimary, container, tertiary;
+        Palette(String name, String bg, String s1, String s2, String s3, String on, String muted, String p, String op, String c, String t) {
+            this.name = name;
+            this.bg = Color.parseColor(bg);
+            this.s1 = Color.parseColor(s1);
+            this.s2 = Color.parseColor(s2);
+            this.s3 = Color.parseColor(s3);
+            this.on = Color.parseColor(on);
+            this.muted = Color.parseColor(muted);
+            this.primary = Color.parseColor(p);
+            this.onPrimary = Color.parseColor(op);
+            this.container = Color.parseColor(c);
+            this.tertiary = Color.parseColor(t);
+        }
+    }
+
+    static class VinylDiscView extends View {
+        private Bitmap labelBitmap;
+        private String fallbackLetter = "♪";
+        private int accentColor = Color.parseColor("#D3BCFD");
+        private int labelBg = Color.parseColor("#4F378A");
+        private int holeBg = Color.parseColor("#141218");
+        private float angle = 0f;
+        private float spinVelocity = 0f;
+        private boolean spinning = false;
+        private int cachedSize = -1;
+
+        private final Paint bodyPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint sheenPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint groovePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint rimPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint labelFill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint bmpPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+        private final Paint letterPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path clipPath = new Path();
+        private final Rect srcRect = new Rect();
+        private final RectF dstRect = new RectF();
+        private final Matrix sheenMatrix = new Matrix();
+        private Shader sheenShader;
+
+        VinylDiscView(Context ctx) {
+            super(ctx);
+            groovePaint.setStyle(Paint.Style.STROKE);
+            rimPaint.setStyle(Paint.Style.STROKE);
+            letterPaint.setTextAlign(Paint.Align.CENTER);
+            letterPaint.setTypeface(Typeface.DEFAULT_BOLD);
+        }
+
+        void setColors(int accent, int container, int hole) {
+            this.accentColor = accent;
+            this.labelBg = container;
+            this.holeBg = hole;
+            invalidate();
+        }
+
+        void setArtwork(Bitmap bmp, String letter) {
+            this.labelBitmap = bmp;
+            this.fallbackLetter = (letter != null && !letter.isEmpty()) ? letter : "♪";
+            invalidate();
+        }
+
+        void setSpinning(boolean active) {
+            this.spinning = active;
+        }
+
+        void step() {
+            float target = spinning ? 2.15f : 0f;
+            spinVelocity += (target - spinVelocity) * 0.14f;
+            if (Math.abs(spinVelocity) < 0.01f && !spinning) {
+                spinVelocity = 0f;
+                return;
+            }
+            angle = (angle + spinVelocity) % 360f;
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas c) {
+            int w = getWidth();
+            int h = getHeight();
+            int size = Math.min(w, h);
+            if (size <= 4) return;
+            float cx = w * 0.5f;
+            float cy = h * 0.5f;
+            float outerR = size * 0.485f;
+            float labelR = outerR * 0.46f;
+            float spindleR = Math.max(2.2f, outerR * 0.095f);
+
+            if (cachedSize != size) {
+                cachedSize = size;
+                bodyPaint.setShader(new RadialGradient(
+                    cx, cy, outerR,
+                    new int[]{
+                        Color.parseColor("#1D1D24"),
+                        Color.parseColor("#0B0B0F"),
+                        Color.parseColor("#14141B"),
+                        Color.parseColor("#09090C")
+                    },
+                    new float[]{0.42f, 0.65f, 0.85f, 1.0f},
+                    Shader.TileMode.CLAMP
+                ));
+                sheenShader = new SweepGradient(
+                    cx, cy,
+                    new int[]{
+                        Color.TRANSPARENT,
+                        Color.argb(58, 255, 255, 255),
+                        Color.TRANSPARENT,
+                        Color.TRANSPARENT,
+                        Color.argb(46, 255, 255, 255),
+                        Color.TRANSPARENT
+                    },
+                    new float[]{0.0f, 0.10f, 0.24f, 0.50f, 0.61f, 0.76f}
+                );
+                sheenPaint.setShader(sheenShader);
+            }
+
+            // Pressed dark LP disc body
+            c.drawCircle(cx, cy, outerR, bodyPaint);
+
+            // Fine concentric vinyl micro-grooves
+            groovePaint.setStrokeWidth(Math.max(0.6f, size * 0.008f));
+            float span = outerR * 0.93f - labelR * 1.09f;
+            int rings = 10;
+            for (int i = 0; i < rings; i++) {
+                float r = labelR * 1.09f + (span * i) / Math.max(1, rings - 1);
+                groovePaint.setColor(i % 2 == 0 ? Color.argb(30, 255, 255, 255) : Color.argb(38, 0, 0, 0));
+                c.drawCircle(cx, cy, r, groovePaint);
+            }
+
+            // Subtle anisotropic specular glint across the vinyl surface
+            if (sheenShader != null) {
+                sheenMatrix.setRotate(angle * 0.35f - 32f, cx, cy);
+                sheenShader.setLocalMatrix(sheenMatrix);
+                c.drawCircle(cx, cy, outerR * 0.96f, sheenPaint);
+            }
+
+            // Crisp outer glossy edge highlight
+            rimPaint.setStrokeWidth(Math.max(0.9f, size * 0.018f));
+            rimPaint.setColor(Color.argb(65, 255, 255, 255));
+            c.drawCircle(cx, cy, outerR - rimPaint.getStrokeWidth() * 0.5f, rimPaint);
+
+            // Rotating center album label
+            c.save();
+            c.rotate(angle, cx, cy);
+
+            labelFill.setStyle(Paint.Style.FILL);
+            labelFill.setColor(labelBg);
+            c.drawCircle(cx, cy, labelR, labelFill);
+
+            if (labelBitmap != null && !labelBitmap.isRecycled()) {
+                clipPath.reset();
+                clipPath.addCircle(cx, cy, labelR, Path.Direction.CW);
+                c.save();
+                c.clipPath(clipPath);
+                int bw = labelBitmap.getWidth();
+                int bh = labelBitmap.getHeight();
+                int side = Math.min(bw, bh);
+                int sx = (bw - side) / 2;
+                int sy = (bh - side) / 2;
+                srcRect.set(sx, sy, sx + side, sy + side);
+                dstRect.set(cx - labelR, cy - labelR, cx + labelR, cy + labelR);
+                c.drawBitmap(labelBitmap, srcRect, dstRect, bmpPaint);
+                c.restore();
+            } else {
+                letterPaint.setColor(accentColor);
+                letterPaint.setTextSize(labelR * 0.95f);
+                Paint.FontMetrics fm = letterPaint.getFontMetrics();
+                c.drawText(fallbackLetter, cx, cy - (fm.ascent + fm.descent) * 0.5f, letterPaint);
+            }
+
+            // Accent ring around center label
+            rimPaint.setStrokeWidth(Math.max(1.0f, size * 0.024f));
+            rimPaint.setColor(Color.argb(175, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor)));
+            c.drawCircle(cx, cy, labelR, rimPaint);
+            c.restore();
+
+            // Center metallic collar & spindle hole
+            rimPaint.setStrokeWidth(Math.max(0.8f, size * 0.02f));
+            rimPaint.setColor(Color.argb(190, 235, 235, 245));
+            c.drawCircle(cx, cy, spindleR + rimPaint.getStrokeWidth() * 0.45f, rimPaint);
+
+            labelFill.setColor(holeBg);
+            c.drawCircle(cx, cy, spindleR, labelFill);
+        }
+    }
+
+    static class WaveSeekBar extends View {
+        interface Listener {
+            void onScrub(int progress);
+            void onStartScrub();
+            void onStopScrub(int progress);
+        }
+
+        private int max = 100;
+        private int progress = 0;
+        private int activeColor = Color.WHITE;
+        private int trackColor = Color.DKGRAY;
+        private boolean playing = false;
+        private boolean lively = true;
+        private boolean dragging = false;
+        private float phase = 0f;
+        private float ampFactor = 0f;
+        private Listener listener;
+
+        private final Paint wavePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint trackPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint thumbPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path wavePath = new Path();
+        private final RectF thumbRect = new RectF();
+        private final float density;
+
+        WaveSeekBar(Context ctx) {
+            super(ctx);
+            density = ctx.getResources().getDisplayMetrics().density;
+            wavePaint.setStyle(Paint.Style.STROKE);
+            wavePaint.setStrokeCap(Paint.Cap.ROUND);
+            wavePaint.setStrokeJoin(Paint.Join.ROUND);
+            wavePaint.setStrokeWidth(3.2f * density);
+
+            trackPaint.setStyle(Paint.Style.STROKE);
+            trackPaint.setStrokeCap(Paint.Cap.ROUND);
+            trackPaint.setStrokeWidth(3.2f * density);
+
+            thumbPaint.setStyle(Paint.Style.FILL);
+        }
+
+        void setListener(Listener l) {
+            this.listener = l;
+        }
+
+        void setLively(boolean v) {
+            this.lively = v;
+            invalidate();
+        }
+
+        void setColors(int active, int inactive) {
+            this.activeColor = active;
+            this.trackColor = inactive;
+            invalidate();
+        }
+
+        void setMax(int m) {
+            this.max = Math.max(1, m);
+            if (progress > this.max) progress = this.max;
+            invalidate();
+        }
+
+        void setProgress(int p) {
+            this.progress = Math.max(0, Math.min(max, p));
+            invalidate();
+        }
+
+        void setPlaying(boolean isPlaying) {
+            this.playing = isPlaying;
+            invalidate();
+        }
+
+        void stepAnimation() {
+            float target = playing ? 1f : 0f;
+            boolean dirty = false;
+            if (Math.abs(ampFactor - target) > 0.01f) {
+                ampFactor += (target - ampFactor) * 0.22f;
+                dirty = true;
+            } else if (ampFactor != target) {
+                ampFactor = target;
+                dirty = true;
+            }
+            if (playing || ampFactor > 0.01f) {
+                phase += lively ? 0.26f : 0.13f;
+                if (phase > (float) (Math.PI * 200.0)) phase = 0f;
+                dirty = true;
+            }
+            if (dirty) invalidate();
+        }
+
+        @Override
+        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            int w = MeasureSpec.getSize(widthMeasureSpec);
+            int desiredH = Math.round(34f * density);
+            setMeasuredDimension(w, resolveSize(desiredH, heightMeasureSpec));
+        }
+
+        @Override
+        protected void onDraw(Canvas c) {
+            float padX = 8f * density;
+            float usableW = Math.max(1f, getWidth() - padX * 2f);
+            float cy = getHeight() * 0.5f;
+            float frac = (float) progress / (float) Math.max(1, max);
+            float thumbX = padX + usableW * frac;
+            float gap = 5.5f * density;
+
+            wavePaint.setColor(activeColor);
+            trackPaint.setColor(trackColor);
+            thumbPaint.setColor(activeColor);
+
+            float activeEnd = Math.max(padX, thumbX - gap);
+            if (activeEnd > padX + 1f) {
+                float amp = (lively ? 3.6f : 2.1f) * density * ampFactor;
+                float wavelength = 24f * density;
+                float step = Math.max(2f, 2.5f * density);
+                wavePath.reset();
+                float x = padX;
+                boolean first = true;
+                while (x < activeEnd) {
+                    float edgeFade = Math.min(1f, (activeEnd - x) / (10f * density));
+                    float y = cy + (float) Math.sin((x / wavelength) * (Math.PI * 2.0) - phase) * amp * edgeFade;
+                    if (first) {
+                        wavePath.moveTo(x, y);
+                        first = false;
+                    } else {
+                        wavePath.lineTo(x, y);
+                    }
+                    x += step;
+                }
+                wavePath.lineTo(activeEnd, cy);
+                c.drawPath(wavePath, wavePaint);
+            }
+
+            float restStart = Math.min(padX + usableW, thumbX + gap);
+            if (restStart < padX + usableW - 1f) {
+                c.drawLine(restStart, cy, padX + usableW, cy, trackPaint);
+            }
+
+            float tw = (dragging ? 5.2f : 4.0f) * density;
+            float th = (dragging ? 20f : 16f) * density;
+            thumbRect.set(thumbX - tw * 0.5f, cy - th * 0.5f, thumbX + tw * 0.5f, cy + th * 0.5f);
+            c.drawRoundRect(thumbRect, tw * 0.5f, tw * 0.5f, thumbPaint);
+        }
+
+        private int xToProgress(float rawX) {
+            float padX = 8f * density;
+            float usableW = Math.max(1f, getWidth() - padX * 2f);
+            float frac = Math.max(0f, Math.min(1f, (rawX - padX) / usableW));
+            return Math.round(frac * max);
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent ev) {
+            int act = ev.getActionMasked();
+            if (act == MotionEvent.ACTION_DOWN) {
+                if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
+                dragging = true;
+                progress = xToProgress(ev.getX());
+                if (listener != null) {
+                    listener.onStartScrub();
+                    listener.onScrub(progress);
+                }
+                invalidate();
+                return true;
+            } else if (act == MotionEvent.ACTION_MOVE) {
+                progress = xToProgress(ev.getX());
+                if (listener != null) listener.onScrub(progress);
+                invalidate();
+                return true;
+            } else if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
+                dragging = false;
+                progress = xToProgress(ev.getX());
+                if (listener != null) listener.onStopScrub(progress);
+                invalidate();
+                return true;
+            }
+            return super.onTouchEvent(ev);
+        }
+    }
+
+    static class IconView extends View {
+        static final int CHEVRON_DOWN = 1;
+        static final int HEART_OUTLINE = 2;
+        static final int HEART_FILLED = 3;
+        static final int PLAY = 4;
+        static final int PAUSE = 5;
+        static final int PREV = 6;
+        static final int NEXT = 7;
+        static final int REW10 = 8;
+        static final int FWD10 = 9;
+        static final int SHUFFLE = 10;
+        static final int REPEAT = 11;
+        static final int GEAR = 12;
+        static final int BACK = 13;
+        static final int FOLDER = 14;
+
+        private int kind;
+        private int tint = Color.WHITE;
+        private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint txt = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path path = new Path();
+        private final RectF oval = new RectF();
+
+        IconView(Context ctx, int kind) {
+            super(ctx);
+            this.kind = kind;
+            stroke.setStyle(Paint.Style.STROKE);
+            stroke.setStrokeCap(Paint.Cap.ROUND);
+            stroke.setStrokeJoin(Paint.Join.ROUND);
+            fill.setStyle(Paint.Style.FILL);
+            txt.setTextAlign(Paint.Align.CENTER);
+            txt.setTypeface(Typeface.DEFAULT_BOLD);
+        }
+
+        void setIcon(int kind, int color) {
+            this.kind = kind;
+            this.tint = color;
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas c) {
+            float w = getWidth();
+            float h = getHeight();
+            float s = Math.min(w, h);
+            float cx = w * 0.5f;
+            float cy = h * 0.5f;
+            float u = s / 24f;
+            stroke.setColor(tint);
+            stroke.setStrokeWidth(Math.max(2f, 2.1f * u));
+            fill.setColor(tint);
+            txt.setColor(tint);
+            path.reset();
+
+            if (kind == CHEVRON_DOWN) {
+                path.moveTo(cx - 5.5f * u, cy - 2.4f * u);
+                path.lineTo(cx, cy + 3.1f * u);
+                path.lineTo(cx + 5.5f * u, cy - 2.4f * u);
+                c.drawPath(path, stroke);
+            } else if (kind == BACK) {
+                path.moveTo(cx + 2.8f * u, cy - 5.5f * u);
+                path.lineTo(cx - 2.8f * u, cy);
+                path.lineTo(cx + 2.8f * u, cy + 5.5f * u);
+                c.drawPath(path, stroke);
+            } else if (kind == HEART_OUTLINE || kind == HEART_FILLED) {
+                path.moveTo(cx, cy + 6.8f * u);
+                path.cubicTo(cx - 9.0f * u, cy + 1.4f * u, cx - 8.6f * u, cy - 6.8f * u, cx - 3.6f * u, cy - 6.8f * u);
+                path.cubicTo(cx - 1.3f * u, cy - 6.8f * u, cx, cy - 5.1f * u, cx, cy - 4.2f * u);
+                path.cubicTo(cx, cy - 5.1f * u, cx + 1.3f * u, cy - 6.8f * u, cx + 3.6f * u, cy - 6.8f * u);
+                path.cubicTo(cx + 8.6f * u, cy - 6.8f * u, cx + 9.0f * u, cy + 1.4f * u, cx, cy + 6.8f * u);
+                path.close();
+                c.drawPath(path, kind == HEART_FILLED ? fill : stroke);
+            } else if (kind == PLAY) {
+                path.moveTo(cx - 4.2f * u, cy - 6.2f * u);
+                path.lineTo(cx + 6.2f * u, cy);
+                path.lineTo(cx - 4.2f * u, cy + 6.2f * u);
+                path.close();
+                c.drawPath(path, fill);
+            } else if (kind == PAUSE) {
+                oval.set(cx - 5.0f * u, cy - 6.2f * u, cx - 1.5f * u, cy + 6.2f * u);
+                c.drawRoundRect(oval, 1.3f * u, 1.3f * u, fill);
+                oval.set(cx + 1.5f * u, cy - 6.2f * u, cx + 5.0f * u, cy + 6.2f * u);
+                c.drawRoundRect(oval, 1.3f * u, 1.3f * u, fill);
+            } else if (kind == PREV) {
+                oval.set(cx - 6.2f * u, cy - 5.8f * u, cx - 4.1f * u, cy + 5.8f * u);
+                c.drawRoundRect(oval, 1.0f * u, 1.0f * u, fill);
+                path.moveTo(cx + 5.8f * u, cy - 5.8f * u);
+                path.lineTo(cx - 2.6f * u, cy);
+                path.lineTo(cx + 5.8f * u, cy + 5.8f * u);
+                path.close();
+                c.drawPath(path, fill);
+            } else if (kind == NEXT) {
+                oval.set(cx + 4.1f * u, cy - 5.8f * u, cx + 6.2f * u, cy + 5.8f * u);
+                c.drawRoundRect(oval, 1.0f * u, 1.0f * u, fill);
+                path.moveTo(cx - 5.8f * u, cy - 5.8f * u);
+                path.lineTo(cx + 2.6f * u, cy);
+                path.lineTo(cx - 5.8f * u, cy + 5.8f * u);
+                path.close();
+                c.drawPath(path, fill);
+            } else if (kind == REW10 || kind == FWD10) {
+                boolean rev = (kind == REW10);
+                stroke.setStrokeWidth(Math.max(1.8f, 1.9f * u));
+                oval.set(cx - 6.6f * u, cy - 6.4f * u, cx + 6.6f * u, cy + 6.8f * u);
+                c.drawArc(oval, rev ? -135f : -45f, rev ? -270f : 270f, false, stroke);
+                float ax = rev ? cx - 4.6f * u : cx + 4.6f * u;
+                float ay = cy - 4.6f * u;
+                path.moveTo(ax, ay - 2.4f * u);
+                path.lineTo(ax, ay + 1.3f * u);
+                path.lineTo(rev ? ax + 3.4f * u : ax - 3.4f * u, ay + 0.8f * u);
+                c.drawPath(path, stroke);
+                txt.setTextSize(6.6f * u);
+                c.drawText("10", cx, cy + 2.7f * u, txt);
+            } else if (kind == SHUFFLE) {
+                stroke.setStrokeWidth(Math.max(1.8f, 1.9f * u));
+                path.moveTo(cx - 6.8f * u, cy - 4.2f * u);
+                path.cubicTo(cx - 1.5f * u, cy - 4.2f * u, cx + 1.5f * u, cy + 4.2f * u, cx + 6.8f * u, cy + 4.2f * u);
+                c.drawPath(path, stroke);
+                path.reset();
+                path.moveTo(cx - 6.8f * u, cy + 4.2f * u);
+                path.cubicTo(cx - 1.5f * u, cy + 4.2f * u, cx + 1.5f * u, cy - 4.2f * u, cx + 6.8f * u, cy - 4.2f * u);
+                c.drawPath(path, stroke);
+                path.reset();
+                path.moveTo(cx + 4.4f * u, cy - 6.4f * u);
+                path.lineTo(cx + 6.9f * u, cy - 4.2f * u);
+                path.lineTo(cx + 4.4f * u, cy - 2.0f * u);
+                path.moveTo(cx + 4.4f * u, cy + 2.0f * u);
+                path.lineTo(cx + 6.9f * u, cy + 4.2f * u);
+                path.lineTo(cx + 4.4f * u, cy + 6.4f * u);
+                c.drawPath(path, stroke);
+            } else if (kind == REPEAT) {
+                stroke.setStrokeWidth(Math.max(1.8f, 1.9f * u));
+                oval.set(cx - 6.6f * u, cy - 4.4f * u, cx + 6.6f * u, cy + 4.4f * u);
+                c.drawRoundRect(oval, 4.0f * u, 4.0f * u, stroke);
+                path.moveTo(cx + 2.8f * u, cy - 6.4f * u);
+                path.lineTo(cx + 5.4f * u, cy - 4.4f * u);
+                path.lineTo(cx + 2.8f * u, cy - 2.4f * u);
+                c.drawPath(path, stroke);
+            } else if (kind == GEAR) {
+                stroke.setStrokeWidth(Math.max(1.8f, 1.9f * u));
+                c.drawCircle(cx, cy, 3.0f * u, stroke);
+                c.drawCircle(cx, cy, 6.2f * u, stroke);
+                for (int i = 0; i < 8; i++) {
+                    double ang = i * (Math.PI / 4.0);
+                    float x1 = cx + (float) Math.cos(ang) * 6.2f * u;
+                    float y1 = cy + (float) Math.sin(ang) * 6.2f * u;
+                    float x2 = cx + (float) Math.cos(ang) * 8.3f * u;
+                    float y2 = cy + (float) Math.sin(ang) * 8.3f * u;
+                    c.drawLine(x1, y1, x2, y2, stroke);
+                }
+            } else if (kind == FOLDER) {
+                stroke.setStrokeWidth(Math.max(1.7f, 1.8f * u));
+                path.moveTo(cx - 7.5f * u, cy - 5.0f * u);
+                path.lineTo(cx - 1.5f * u, cy - 5.0f * u);
+                path.lineTo(cx + 0.5f * u, cy - 3.0f * u);
+                path.lineTo(cx + 7.5f * u, cy - 3.0f * u);
+                path.lineTo(cx + 7.5f * u, cy + 5.5f * u);
+                path.lineTo(cx - 7.5f * u, cy + 5.5f * u);
+                path.close();
+                c.drawPath(path, stroke);
+            }
+        }
+    }
+
+    private final Palette[] palettes = new Palette[]{
+        new Palette("Lavanda", "#141218", "#1d1a22", "#26222c", "#322c3a", "#ece6f0", "#b8afc2", "#d3bcfd", "#381e72", "#4f378a", "#f0b7c5"),
+        new Palette("Salvia", "#101511", "#181f19", "#212a22", "#2c372d", "#e2e9e2", "#a6b5a7", "#a6d5b2", "#11381e", "#2a4f34", "#a7cdd8"),
+        new Palette("Durazno", "#181210", "#221a17", "#2d221f", "#3a2d28", "#f2e4df", "#c2aba3", "#ffb59c", "#54210f", "#713621", "#e3c38c"),
+        new Palette("Cielo", "#101419", "#171d25", "#202833", "#2a3544", "#e2e8f2", "#a4b2c7", "#9cd0ff", "#003258", "#194973", "#c4c0ea"),
+        new Palette("Rosa", "#191115", "#23181d", "#2e2027", "#3b2932", "#f2e4ea", "#c4aab6", "#ffb0cc", "#571c36", "#73324d", "#f0c38e"),
+        new Palette("Ámbar", "#17140e", "#211d15", "#2c261c", "#393124", "#f0eadf", "#c2b6a1", "#f4c86d", "#452e00", "#614408", "#a8d4ad"),
+        new Palette("Menta", "#0e1615", "#152120", "#1c2c2b", "#253937", "#e1eeec", "#a1bab7", "#7ee0d2", "#003731", "#0c5048", "#c7bfff"),
+        new Palette("Obsidiana", "#0b0b0e", "#131318", "#1b1b22", "#262630", "#f2f2f7", "#a8a8b8", "#e2e2ee", "#14141c", "#323240", "#9cd0ff")
+    };
+    private int themeIdx = 0;
+    private int bgDimPct = 65;
+    private boolean smoothFade = true;
+    private boolean livelyWave = true;
+    private long sleepEndMs = 0L;
+    private int activeSleepMins = 0;
+    private Bitmap customBgBitmap;
+
+    private final List<Track> allTracks = new ArrayList<>();
+    private final List<Track> shownTracks = new ArrayList<>();
+    private final Set<String> favIds = new HashSet<>();
+    private final Set<String> hiddenFolders = new HashSet<>();
+    private final Set<String> extraTrees = new HashSet<>();
+    private final Map<Long, Bitmap> thumbCache = new HashMap<>();
+    private final Map<Long, Bitmap> fullArtCache = new HashMap<>();
+    private final Set<Long> noArtIds = new HashSet<>();
+    private final ExecutorService artPool = Executors.newFixedThreadPool(2);
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private final Random rng = new Random();
+    private final float[] speeds = new float[]{0.75f, 1.0f, 1.25f, 1.5f};
+
+    private SharedPreferences prefs;
+    private static MediaPlayer mp;
+    private static Track currentTrack;
+    private static boolean isPlaying = false;
+    private boolean shuffle = false;
+    private boolean repeat = false;
+    private int speedIdx = 1;
+    private int activeTab = 0;
+    private String query = "";
+    private boolean scrubbing = false;
+
+    private FrameLayout root;
+    private ImageView customBgView;
+    private View customBgScrim;
+    private LinearLayout libraryView;
+    private LinearLayout settingsView;
+    private LinearLayout settingsContent;
+    private FrameLayout settingsBtnWrap;
+    private IconView settingsBtnIcon;
+    private FrameLayout settingsBackWrap;
+    private IconView settingsBackIcon;
+    private TextView settingsTitleTv;
+    private LinearLayout playerView;
+    private LinearLayout miniBar;
+    private EditText searchBox;
+    private TextView tabAll;
+    private TextView tabFavs;
+    private ListView listView;
+    private TrackAdapter adapter;
+
+    private VinylDiscView miniDisc;
+    private TextView miniTitle;
+    private TextView miniArtist;
+    private FrameLayout miniPlayWrap;
+    private IconView miniPlayIcon;
+
+    private FrameLayout backBtnWrap;
+    private IconView backIcon;
+    private FrameLayout favBtnWrap;
+    private IconView favIcon;
+    private ImageView bigArt;
+    private TextView bigArtLetter;
+    private TextView coverPickBtn;
+    private FrameLayout bigArtWrap;
+    private TextView nowTitle;
+    private TextView nowArtist;
+    private TextView nowAlbum;
+    private WaveSeekBar waveSeek;
+    private TextView curTimeTv;
+    private TextView totTimeTv;
+
+    private FrameLayout rewWrap;
+    private IconView rewIcon;
+    private FrameLayout prevWrap;
+    private IconView prevIcon;
+    private FrameLayout playWrap;
+    private IconView playIcon;
+    private FrameLayout nextWrap;
+    private IconView nextIcon;
+    private FrameLayout fwdWrap;
+    private IconView fwdIcon;
+
+    private FrameLayout shuffleWrap;
+    private IconView shuffleIcon;
+    private TextView speedBtn;
+    private FrameLayout repeatWrap;
+    private IconView repeatIcon;
+
+    private final Runnable ticker = new Runnable() {
+        @Override
+        public void run() {
+            if (waveSeek != null) {
+                waveSeek.stepAnimation();
+            }
+            if (miniDisc != null) {
+                miniDisc.step();
+            }
+            if (sleepEndMs > 0L && System.currentTimeMillis() >= sleepEndMs) {
+                sleepEndMs = 0L;
+                activeSleepMins = 0;
+                if (mp != null && isPlaying) {
+                    togglePlayPause();
+                }
+                if (settingsView != null && settingsView.getVisibility() == View.VISIBLE) {
+                    rebuildSettingsContent();
+                }
+            }
+            if (mp != null && currentTrack != null && !scrubbing) {
+                try {
+                    if (mp.isPlaying()) {
+                        int pos = mp.getCurrentPosition();
+                        int dur = Math.max(1, mp.getDuration());
+                        waveSeek.setMax(dur);
+                        waveSeek.setProgress(pos);
+                        curTimeTv.setText(fmt(pos));
+                        totTimeTv.setText(fmt(dur));
+                    }
+                } catch (Exception ignored) {}
+            }
+            ui.postDelayed(this, 33);
+        }
+    };
+
+    private int dp(int v) {
+        return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics()));
+    }
+
+    private GradientDrawable pill(int color, int radiusDp) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(color);
+        d.setCornerRadius(dp(radiusDp));
+        return d;
+    }
+
+    private GradientDrawable outlinedPill(int fillColor, int strokeColor, int strokeDp, int radiusDp) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(fillColor);
+        d.setStroke(dp(strokeDp), strokeColor);
+        d.setCornerRadius(dp(radiusDp));
+        return d;
+    }
+
+    private int withAlpha(int color, int alpha) {
+        return Color.argb(alpha, Color.red(color), Color.green(color), Color.blue(color));
+    }
+
+    private String fmt(long ms) {
+        long s = Math.max(0, ms / 1000);
+        return String.format(Locale.US, "%d:%02d", s / 60, s % 60);
+    }
+
+    private File customCoverFile(long trackId) {
+        File dir = new File(getFilesDir(), "covers");
+        if (!dir.exists()) dir.mkdirs();
+        return new File(dir, trackId + ".jpg");
+    }
+
+    private File rustCoverDir() {
+        File dir = new File(getFilesDir(), "rust_art_v5");
+        if (!dir.exists()) dir.mkdirs();
+        return dir;
+    }
+
+    private File rustCoverFile(long trackId) {
+        return new File(rustCoverDir(), trackId + ".img");
+    }
+
+    private File customBgFile() {
+        return new File(getFilesDir(), "custom_bg.jpg");
+    }
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        requestWindowFeature(Window.FEATURE_NO_TITLE);
+        prefs = getSharedPreferences("onda_native", MODE_PRIVATE);
+        themeIdx = prefs.getInt("theme", 0) % palettes.length;
+        bgDimPct = prefs.getInt("bg_dim", 65);
+        smoothFade = prefs.getBoolean("smooth_fade", true);
+        livelyWave = prefs.getBoolean("lively_wave", true);
+
+        Set<String> savedFavs = prefs.getStringSet("favs", null);
+        if (savedFavs != null) favIds.addAll(savedFavs);
+        Set<String> savedHidden = prefs.getStringSet("hidden_folders", null);
+        if (savedHidden != null) hiddenFolders.addAll(savedHidden);
+        Set<String> savedTrees = prefs.getStringSet("extra_trees", null);
+        if (savedTrees != null) extraTrees.addAll(savedTrees);
+
+        buildUi();
+        loadSavedCustomBackground();
+        applyPalette();
+        setContentView(root);
+        ui.post(ticker);
+
+        PlaybackService.listener = new PlaybackService.ControlListener() {
+            public void onTogglePlay() { ui.post(() -> togglePlayPause()); }
+            public void onPrev() { ui.post(() -> skipTrack(-1)); }
+            public void onNext() { ui.post(() -> skipTrack(1)); }
+        };
+
+        if (currentTrack != null) {
+            nowTitle.setText(currentTrack.title);
+            nowArtist.setText(currentTrack.artist);
+            nowAlbum.setText(currentTrack.album);
+            miniTitle.setText(currentTrack.title);
+            miniArtist.setText(currentTrack.artist);
+            miniBar.setVisibility(View.VISIBLE);
+            bindArt(currentTrack, bigArt, bigArtLetter, true);
+            bindMiniDisc(currentTrack);
+            animateArtState();
+        }
+
+        List<String> needed = new ArrayList<>();
+        String audioPerm = Build.VERSION.SDK_INT >= 33
+            ? Manifest.permission.READ_MEDIA_AUDIO
+            : Manifest.permission.READ_EXTERNAL_STORAGE;
+        if (checkSelfPermission(audioPerm) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(audioPerm);
+        }
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.POST_NOTIFICATIONS);
+        }
+        if (!needed.isEmpty()) {
+            requestPermissions(needed.toArray(new String[0]), 10);
+        }
+        if (checkSelfPermission(audioPerm) == PackageManager.PERMISSION_GRANTED) {
+            loadDeviceMusic();
+        }
+    }
+
+    private void loadSavedCustomBackground() {
+        File f = customBgFile();
+        if (f.exists() && f.length() > 32) {
+            Bitmap b = decodeFileSampled(f.getAbsolutePath(), 1440);
+            customBgBitmap = b;
+            customBgView.setImageBitmap(b);
+            customBgView.setVisibility(b != null ? View.VISIBLE : View.GONE);
+            customBgScrim.setVisibility(b != null ? View.VISIBLE : View.GONE);
+        } else {
+            customBgBitmap = null;
+            customBgView.setImageDrawable(null);
+            customBgView.setVisibility(View.GONE);
+            customBgScrim.setVisibility(View.GONE);
+        }
+    }
+
+    private TextView makePillBtn(String text, int padH, int padV, float sizeSp) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sizeSp);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setGravity(Gravity.CENTER);
+        tv.setPadding(dp(padH), dp(padV), dp(padH), dp(padV));
+        return tv;
+    }
+
+    private FrameLayout makeIconCircle(int iconKind, int iconDp) {
+        FrameLayout box = new FrameLayout(this);
+        IconView iv = new IconView(this, iconKind);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(iconDp), dp(iconDp), Gravity.CENTER);
+        box.addView(iv, lp);
+        box.setTag(iv);
+        return box;
+    }
+
+    private void buildUi() {
+        root = new FrameLayout(this);
+
+        customBgView = new ImageView(this);
+        customBgView.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        customBgView.setVisibility(View.GONE);
+        root.addView(customBgView, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        customBgScrim = new View(this);
+        customBgScrim.setVisibility(View.GONE);
+        root.addView(customBgScrim, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        libraryView = new LinearLayout(this);
+        libraryView.setOrientation(LinearLayout.VERTICAL);
+        libraryView.setPadding(dp(14), dp(14), dp(14), dp(88));
+
+        LinearLayout topRow = new LinearLayout(this);
+        topRow.setOrientation(LinearLayout.HORIZONTAL);
+        topRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        tabAll = makePillBtn("Canciones", 16, 8, 12);
+        tabFavs = makePillBtn("Favoritos", 16, 8, 12);
+        LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tLp.setMargins(0, 0, dp(8), 0);
+        topRow.addView(tabAll, tLp);
+        topRow.addView(tabFavs, tLp);
+
+        View spacer = new View(this);
+        topRow.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
+
+        settingsBtnWrap = makeIconCircle(IconView.GEAR, 20);
+        settingsBtnIcon = (IconView) settingsBtnWrap.getTag();
+        settingsBtnWrap.setOnClickListener(v -> openSettingsScreen());
+        topRow.addView(settingsBtnWrap, new LinearLayout.LayoutParams(dp(40), dp(40)));
+        libraryView.addView(topRow);
+
+        searchBox = new EditText(this);
+        searchBox.setHint("Buscar canción o artista...");
+        searchBox.setSingleLine(true);
+        searchBox.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        searchBox.setPadding(dp(16), dp(10), dp(16), dp(10));
+        LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sLp.setMargins(0, dp(12), 0, dp(10));
+        libraryView.addView(searchBox, sLp);
+
+        listView = new ListView(this);
+        listView.setDivider(null);
+        listView.setDividerHeight(dp(8));
+        adapter = new TrackAdapter();
+        listView.setAdapter(adapter);
+        libraryView.addView(listView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        root.addView(libraryView, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        settingsView = new LinearLayout(this);
+        settingsView.setOrientation(LinearLayout.VERTICAL);
+        settingsView.setPadding(dp(16), dp(14), dp(16), dp(24));
+        settingsView.setVisibility(View.GONE);
+
+        LinearLayout sTop = new LinearLayout(this);
+        sTop.setOrientation(LinearLayout.HORIZONTAL);
+        sTop.setGravity(Gravity.CENTER_VERTICAL);
+        settingsBackWrap = makeIconCircle(IconView.BACK, 20);
+        settingsBackIcon = (IconView) settingsBackWrap.getTag();
+        settingsBackWrap.setOnClickListener(v -> closeSettingsScreen());
+        sTop.addView(settingsBackWrap, new LinearLayout.LayoutParams(dp(42), dp(42)));
+
+        settingsTitleTv = new TextView(this);
+        settingsTitleTv.setText("Ajustes");
+        settingsTitleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        settingsTitleTv.setTypeface(Typeface.DEFAULT_BOLD);
+        settingsTitleTv.setPadding(dp(12), 0, 0, 0);
+        sTop.addView(settingsTitleTv);
+        settingsView.addView(sTop, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        ScrollView settingsScroll = new ScrollView(this);
+        settingsContent = new LinearLayout(this);
+        settingsContent.setOrientation(LinearLayout.VERTICAL);
+        settingsContent.setPadding(0, dp(14), 0, dp(24));
+        settingsScroll.addView(settingsContent);
+        settingsView.addView(settingsScroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        root.addView(settingsView, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        miniBar = new LinearLayout(this);
+        miniBar.setOrientation(LinearLayout.HORIZONTAL);
+        miniBar.setGravity(Gravity.CENTER_VERTICAL);
+        miniBar.setPadding(dp(8), dp(6), dp(10), dp(6));
+        miniBar.setVisibility(View.GONE);
+
+        miniDisc = new VinylDiscView(this);
+        miniBar.addView(miniDisc, new LinearLayout.LayoutParams(dp(48), dp(48)));
+
+        LinearLayout miniTexts = new LinearLayout(this);
+        miniTexts.setOrientation(LinearLayout.VERTICAL);
+        miniTexts.setPadding(dp(11), 0, dp(8), 0);
+        miniTitle = new TextView(this);
+        miniTitle.setSingleLine(true);
+        miniTitle.setEllipsize(TextUtils.TruncateAt.END);
+        miniTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        miniTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        miniArtist = new TextView(this);
+        miniArtist.setSingleLine(true);
+        miniArtist.setEllipsize(TextUtils.TruncateAt.END);
+        miniArtist.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        miniTexts.addView(miniTitle);
+        miniTexts.addView(miniArtist);
+        miniBar.addView(miniTexts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        miniPlayWrap = makeIconCircle(IconView.PLAY, 20);
+        miniPlayIcon = (IconView) miniPlayWrap.getTag();
+        miniBar.addView(miniPlayWrap, new LinearLayout.LayoutParams(dp(40), dp(40)));
+        miniBar.setOnClickListener(v -> openPlayerScreen());
+        miniPlayWrap.setOnClickListener(v -> togglePlayPause());
+
+        FrameLayout.LayoutParams mLp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
+        mLp.setMargins(dp(12), 0, dp(12), dp(12));
+        root.addView(miniBar, mLp);
+
+        playerView = new LinearLayout(this);
+        playerView.setOrientation(LinearLayout.VERTICAL);
+        playerView.setGravity(Gravity.CENTER_HORIZONTAL);
+        playerView.setPadding(dp(20), dp(16), dp(20), dp(24));
+        playerView.setVisibility(View.GONE);
+
+        LinearLayout pTop = new LinearLayout(this);
+        pTop.setOrientation(LinearLayout.HORIZONTAL);
+        pTop.setGravity(Gravity.CENTER_VERTICAL);
+        backBtnWrap = makeIconCircle(IconView.CHEVRON_DOWN, 22);
+        backIcon = (IconView) backBtnWrap.getTag();
+        backBtnWrap.setOnClickListener(v -> closePlayerScreen());
+        pTop.addView(backBtnWrap, new LinearLayout.LayoutParams(dp(44), dp(44)));
+
+        nowAlbum = new TextView(this);
+        nowAlbum.setGravity(Gravity.CENTER);
+        nowAlbum.setSingleLine(true);
+        nowAlbum.setEllipsize(TextUtils.TruncateAt.END);
+        nowAlbum.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        nowAlbum.setPadding(dp(10), 0, dp(10), 0);
+        pTop.addView(nowAlbum, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        favBtnWrap = makeIconCircle(IconView.HEART_OUTLINE, 22);
+        favIcon = (IconView) favBtnWrap.getTag();
+        favBtnWrap.setOnClickListener(v -> toggleFavorite());
+        pTop.addView(favBtnWrap, new LinearLayout.LayoutParams(dp(44), dp(44)));
+        playerView.addView(pTop, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        bigArtWrap = new FrameLayout(this);
+        bigArtLetter = new TextView(this);
+        bigArtLetter.setGravity(Gravity.CENTER);
+        bigArtLetter.setTextSize(TypedValue.COMPLEX_UNIT_SP, 64);
+        bigArtLetter.setTypeface(Typeface.DEFAULT_BOLD);
+        bigArtWrap.addView(bigArtLetter, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        bigArt = new ImageView(this);
+        bigArt.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        bigArtWrap.addView(bigArt, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        coverPickBtn = makePillBtn("Cambiar portada", 11, 6, 11);
+        coverPickBtn.setTextColor(Color.WHITE);
+        coverPickBtn.setBackground(pill(Color.parseColor("#B0141218"), 99));
+        FrameLayout.LayoutParams cpLp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.END);
+        cpLp.setMargins(0, 0, dp(10), dp(10));
+        coverPickBtn.setOnClickListener(v -> {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("image/*");
+            startActivityForResult(intent, REQ_PICK_COVER);
+        });
+        coverPickBtn.setOnLongClickListener(v -> {
+            if (currentTrack != null) {
+                long id = currentTrack.id;
+                File custom = customCoverFile(id);
+                if (custom.exists()) custom.delete();
+                fullArtCache.remove(id);
+                thumbCache.remove(id);
+                noArtIds.remove(id);
+                bindArt(currentTrack, bigArt, bigArtLetter, true);
+                bindMiniDisc(currentTrack);
+                adapter.notifyDataSetChanged();
+            }
+            return true;
+        });
+        bigArtWrap.addView(coverPickBtn, cpLp);
+        bigArtWrap.setClipToOutline(true);
+
+        LinearLayout.LayoutParams aLp = new LinearLayout.LayoutParams(dp(292), dp(292));
+        aLp.setMargins(0, dp(22), 0, dp(20));
+        playerView.addView(bigArtWrap, aLp);
+
+        nowTitle = new TextView(this);
+        nowTitle.setGravity(Gravity.CENTER);
+        nowTitle.setSingleLine(true);
+        nowTitle.setEllipsize(TextUtils.TruncateAt.END);
+        nowTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        nowTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        playerView.addView(nowTitle, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        nowArtist = new TextView(this);
+        nowArtist.setGravity(Gravity.CENTER);
+        nowArtist.setSingleLine(true);
+        nowArtist.setEllipsize(TextUtils.TruncateAt.END);
+        nowArtist.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        LinearLayout.LayoutParams arLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        arLp.setMargins(0, dp(3), 0, dp(14));
+        playerView.addView(nowArtist, arLp);
+
+        waveSeek = new WaveSeekBar(this);
+        waveSeek.setLively(livelyWave);
+        playerView.addView(waveSeek, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout times = new LinearLayout(this);
+        times.setOrientation(LinearLayout.HORIZONTAL);
+        curTimeTv = new TextView(this);
+        curTimeTv.setText("0:00");
+        curTimeTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        totTimeTv = new TextView(this);
+        totTimeTv.setText("0:00");
+        totTimeTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        times.addView(curTimeTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        times.addView(totTimeTv);
+        LinearLayout.LayoutParams tmLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tmLp.setMargins(dp(8), dp(2), dp(8), dp(14));
+        playerView.addView(times, tmLp);
+
+        LinearLayout primaryControls = new LinearLayout(this);
+        primaryControls.setOrientation(LinearLayout.HORIZONTAL);
+        primaryControls.setGravity(Gravity.CENTER);
+
+        prevWrap = makeIconCircle(IconView.PREV, 22);
+        prevIcon = (IconView) prevWrap.getTag();
+        rewWrap = makeIconCircle(IconView.REW10, 24);
+        rewIcon = (IconView) rewWrap.getTag();
+        playWrap = makeIconCircle(IconView.PAUSE, 28);
+        playIcon = (IconView) playWrap.getTag();
+        fwdWrap = makeIconCircle(IconView.FWD10, 24);
+        fwdIcon = (IconView) fwdWrap.getTag();
+        nextWrap = makeIconCircle(IconView.NEXT, 22);
+        nextIcon = (IconView) nextWrap.getTag();
+
+        View[] mainRow = new View[]{prevWrap, rewWrap, playWrap, fwdWrap, nextWrap};
+        for (View b : mainRow) {
+            boolean isMain = (b == playWrap);
+            LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(dp(isMain ? 76 : 46), dp(isMain ? 62 : 46));
+            bLp.setMargins(dp(5), 0, dp(5), 0);
+            primaryControls.addView(b, bLp);
+        }
+        playerView.addView(primaryControls);
+
+        LinearLayout utilRow = new LinearLayout(this);
+        utilRow.setOrientation(LinearLayout.HORIZONTAL);
+        utilRow.setGravity(Gravity.CENTER);
+        shuffleWrap = makeIconCircle(IconView.SHUFFLE, 20);
+        shuffleIcon = (IconView) shuffleWrap.getTag();
+        speedBtn = makePillBtn("1×", 18, 9, 12);
+        repeatWrap = makeIconCircle(IconView.REPEAT, 20);
+        repeatIcon = (IconView) repeatWrap.getTag();
+
+        LinearLayout.LayoutParams uSide = new LinearLayout.LayoutParams(dp(44), dp(40));
+        uSide.setMargins(dp(8), 0, dp(8), 0);
+        LinearLayout.LayoutParams uMid = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40));
+        uMid.setMargins(dp(6), 0, dp(6), 0);
+        utilRow.addView(shuffleWrap, uSide);
+        utilRow.addView(speedBtn, uMid);
+        utilRow.addView(repeatWrap, uSide);
+
+        LinearLayout.LayoutParams urLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        urLp.setMargins(0, dp(16), 0, 0);
+        playerView.addView(utilRow, urLp);
+
+        root.addView(playerView, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        tabAll.setOnClickListener(v -> { activeTab = 0; filterTracks(); applyPalette(); });
+        tabFavs.setOnClickListener(v -> { activeTab = 1; filterTracks(); applyPalette(); });
+        searchBox.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int st, int c, int a) {}
+            public void onTextChanged(CharSequence s, int st, int b, int c) { query = s.toString().toLowerCase(Locale.US).trim(); filterTracks(); }
+            public void afterTextChanged(Editable e) {}
+        });
+        listView.setOnItemClickListener((p, v, pos, id) -> {
+            if (pos >= 0 && pos < shownTracks.size()) {
+                playTrack(shownTracks.get(pos), true);
+            }
+        });
+        playWrap.setOnClickListener(v -> togglePlayPause());
+        rewWrap.setOnClickListener(v -> seekDelta(-10000));
+        fwdWrap.setOnClickListener(v -> seekDelta(10000));
+        prevWrap.setOnClickListener(v -> skipTrack(-1));
+        nextWrap.setOnClickListener(v -> skipTrack(1));
+        shuffleWrap.setOnClickListener(v -> { shuffle = !shuffle; applyPalette(); });
+        repeatWrap.setOnClickListener(v -> { repeat = !repeat; if (mp != null) mp.setLooping(repeat); applyPalette(); });
+        speedBtn.setOnClickListener(v -> {
+            speedIdx = (speedIdx + 1) % speeds.length;
+            speedBtn.setText(speeds[speedIdx] + "×");
+            applyPlaybackSpeed();
+        });
+        waveSeek.setListener(new WaveSeekBar.Listener() {
+            public void onStartScrub() { scrubbing = true; }
+            public void onScrub(int progress) { curTimeTv.setText(fmt(progress)); }
+            public void onStopScrub(int progress) {
+                scrubbing = false;
+                if (mp != null) mp.seekTo(progress);
+            }
+        });
+    }
+
+    private TextView makeSectionHeader(String label, int topMarginDp, Palette p) {
+        TextView tv = new TextView(this);
+        tv.setText(label);
+        tv.setTextColor(p.primary);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(dp(4), dp(topMarginDp), 0, dp(8));
+        tv.setLayoutParams(lp);
+        return tv;
+    }
+
+    private void openSettingsScreen() {
+        rebuildSettingsContent();
+        settingsView.setVisibility(View.VISIBLE);
+        libraryView.setVisibility(View.GONE);
+        miniBar.setVisibility(View.GONE);
+        playerView.setVisibility(View.GONE);
+    }
+
+    private void closeSettingsScreen() {
+        settingsView.setVisibility(View.GONE);
+        libraryView.setVisibility(View.VISIBLE);
+        if (currentTrack != null) miniBar.setVisibility(View.VISIBLE);
+    }
+
+    private void rebuildSettingsContent() {
+        settingsContent.removeAllViews();
+        Palette p = palettes[themeIdx];
+        int cardFill = customBgBitmap != null ? withAlpha(p.s2, 224) : p.s2;
+
+        settingsContent.addView(makeSectionHeader("Tema de color", 0, p));
+
+        for (int r = 0; r < palettes.length; r += 2) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            for (int c = 0; c < 2 && r + c < palettes.length; c++) {
+                final int idx = r + c;
+                Palette opt = palettes[idx];
+                boolean selected = (idx == themeIdx);
+                LinearLayout card = new LinearLayout(this);
+                card.setOrientation(LinearLayout.HORIZONTAL);
+                card.setGravity(Gravity.CENTER_VERTICAL);
+                card.setPadding(dp(12), dp(11), dp(12), dp(11));
+                card.setBackground(selected
+                    ? outlinedPill(withAlpha(p.container, customBgBitmap != null ? 235 : 255), p.primary, 2, 18)
+                    : pill(cardFill, 18));
+
+                View dot = new View(this);
+                dot.setBackground(pill(opt.primary, 99));
+                card.addView(dot, new LinearLayout.LayoutParams(dp(18), dp(18)));
+
+                View dot2 = new View(this);
+                dot2.setBackground(pill(opt.tertiary, 99));
+                LinearLayout.LayoutParams d2Lp = new LinearLayout.LayoutParams(dp(10), dp(10));
+                d2Lp.setMargins(dp(-4), dp(8), 0, 0);
+                card.addView(dot2, d2Lp);
+
+                TextView nameTv = new TextView(this);
+                nameTv.setText(opt.name);
+                nameTv.setTextColor(selected ? p.on : p.muted);
+                nameTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                nameTv.setTypeface(Typeface.DEFAULT_BOLD);
+                nameTv.setPadding(dp(9), 0, 0, 0);
+                card.addView(nameTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                card.setOnClickListener(v -> {
+                    themeIdx = idx;
+                    prefs.edit().putInt("theme", idx).apply();
+                    applyPalette();
+                    rebuildSettingsContent();
+                });
+
+                LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                cLp.setMargins(c == 0 ? 0 : dp(5), 0, c == 0 ? dp(5) : 0, dp(9));
+                row.addView(card, cLp);
+            }
+            settingsContent.addView(row);
+        }
+
+        settingsContent.addView(makeSectionHeader("Fondo personalizado", 12, p));
+        LinearLayout bgBtns = new LinearLayout(this);
+        bgBtns.setOrientation(LinearLayout.HORIZONTAL);
+        TextView pickBgBtn = makePillBtn(customBgBitmap != null ? "Cambiar imagen" : "Elegir imagen", 14, 10, 12);
+        pickBgBtn.setBackground(pill(p.primary, 99));
+        pickBgBtn.setTextColor(p.onPrimary);
+        pickBgBtn.setOnClickListener(v -> {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("image/*");
+            startActivityForResult(intent, REQ_PICK_BG);
+        });
+        LinearLayout.LayoutParams pbLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        pbLp.setMargins(0, 0, customBgBitmap != null ? dp(6) : 0, 0);
+        bgBtns.addView(pickBgBtn, pbLp);
+
+        if (customBgBitmap != null) {
+            TextView clearBgBtn = makePillBtn("Quitar fondo", 14, 10, 12);
+            clearBgBtn.setBackground(pill(cardFill, 99));
+            clearBgBtn.setTextColor(p.on);
+            clearBgBtn.setOnClickListener(v -> {
+                File f = customBgFile();
+                if (f.exists()) f.delete();
+                loadSavedCustomBackground();
+                applyPalette();
+                rebuildSettingsContent();
+            });
+            LinearLayout.LayoutParams cbLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            cbLp.setMargins(dp(6), 0, 0, 0);
+            bgBtns.addView(clearBgBtn, cbLp);
+        }
+        settingsContent.addView(bgBtns);
+
+        if (customBgBitmap != null) {
+            LinearLayout dimRow = new LinearLayout(this);
+            dimRow.setOrientation(LinearLayout.HORIZONTAL);
+            int[] dimVals = new int[]{45, 65, 82};
+            String[] dimLabels = new String[]{"Suave 45%", "Medio 65%", "Alto 82%"};
+            for (int i = 0; i < dimVals.length; i++) {
+                final int dv = dimVals[i];
+                boolean active = (bgDimPct == dv);
+                TextView chip = makePillBtn(dimLabels[i], 10, 8, 11.5f);
+                chip.setBackground(pill(active ? p.container : cardFill, 99));
+                chip.setTextColor(active ? p.primary : p.muted);
+                chip.setOnClickListener(v -> {
+                    bgDimPct = dv;
+                    prefs.edit().putInt("bg_dim", dv).apply();
+                    applyPalette();
+                    rebuildSettingsContent();
+                });
+                LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                dlp.setMargins(i == 0 ? 0 : dp(4), dp(8), i == 2 ? 0 : dp(4), 0);
+                dimRow.addView(chip, dlp);
+            }
+            settingsContent.addView(dimRow);
+        }
+
+        settingsContent.addView(makeSectionHeader("Reproducción y experiencia", 16, p));
+
+        LinearLayout fadeRow = makeToggleRow(
+            "Fundido al pausar",
+            "Suaviza el volumen al pausar y reanudar",
+            smoothFade ? "Activo" : "Off",
+            smoothFade,
+            p,
+            cardFill
+        );
+        fadeRow.setOnClickListener(v -> {
+            smoothFade = !smoothFade;
+            prefs.edit().putBoolean("smooth_fade", smoothFade).apply();
+            rebuildSettingsContent();
+        });
+        settingsContent.addView(fadeRow);
+
+        LinearLayout waveRow = makeToggleRow(
+            "Estilo de onda",
+            "Amplitud y ritmo de la barra de progreso",
+            livelyWave ? "Viva" : "Suave",
+            livelyWave,
+            p,
+            cardFill
+        );
+        waveRow.setOnClickListener(v -> {
+            livelyWave = !livelyWave;
+            waveSeek.setLively(livelyWave);
+            prefs.edit().putBoolean("lively_wave", livelyWave).apply();
+            rebuildSettingsContent();
+        });
+        settingsContent.addView(waveRow);
+
+        String sleepTitle = "Temporizador de apagado";
+        if (sleepEndMs > System.currentTimeMillis()) {
+            long remMin = Math.max(1L, (sleepEndMs - System.currentTimeMillis() + 59999L) / 60000L);
+            sleepTitle = "Temporizador (" + remMin + " min)";
+        }
+        settingsContent.addView(makeSectionHeader(sleepTitle, 14, p));
+        LinearLayout sleepRow = new LinearLayout(this);
+        sleepRow.setOrientation(LinearLayout.HORIZONTAL);
+        int[] mins = new int[]{0, 15, 30, 45, 60};
+        for (int i = 0; i < mins.length; i++) {
+            final int m = mins[i];
+            boolean selectedSleep = (sleepEndMs <= System.currentTimeMillis()) ? (m == 0) : (m == activeSleepMins);
+            TextView pillTv = makePillBtn(m == 0 ? "Off" : m + "m", 8, 8, 11.5f);
+            pillTv.setBackground(pill(selectedSleep ? p.container : cardFill, 99));
+            pillTv.setTextColor(selectedSleep ? p.primary : p.muted);
+            pillTv.setOnClickListener(v -> {
+                activeSleepMins = m;
+                sleepEndMs = (m == 0) ? 0L : System.currentTimeMillis() + m * 60000L;
+                rebuildSettingsContent();
+            });
+            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            slp.setMargins(i == 0 ? 0 : dp(3), 0, i == mins.length - 1 ? 0 : dp(3), 0);
+            sleepRow.addView(pillTv, slp);
+        }
+        settingsContent.addView(sleepRow);
+
+        settingsContent.addView(makeSectionHeader("Carpetas de música", 16, p));
+
+        LinearLayout actionRow = new LinearLayout(this);
+        actionRow.setOrientation(LinearLayout.HORIZONTAL);
+        TextView addFolderBtn = makePillBtn("+ Buscar carpeta", 14, 10, 12);
+        addFolderBtn.setBackground(pill(p.primary, 99));
+        addFolderBtn.setTextColor(p.onPrimary);
+        addFolderBtn.setOnClickListener(v -> {
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+            startActivityForResult(i, REQ_PICK_FOLDER);
+        });
+        LinearLayout.LayoutParams afLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        afLp.setMargins(0, 0, dp(6), 0);
+        actionRow.addView(addFolderBtn, afLp);
+
+        TextView rescanBtn = makePillBtn("Reescanear", 14, 10, 12);
+        rescanBtn.setBackground(pill(cardFill, 99));
+        rescanBtn.setTextColor(p.on);
+        rescanBtn.setOnClickListener(v -> {
+            noArtIds.clear();
+            thumbCache.clear();
+            fullArtCache.clear();
+            loadDeviceMusic();
+        });
+        LinearLayout.LayoutParams rsLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rsLp.setMargins(dp(6), 0, 0, 0);
+        actionRow.addView(rescanBtn, rsLp);
+        settingsContent.addView(actionRow);
+
+        Map<String, Integer> counts = new LinkedHashMap<>();
+        Map<String, String> labels = new HashMap<>();
+        for (Track t : allTracks) {
+            counts.put(t.folderKey, counts.getOrDefault(t.folderKey, 0) + 1);
+            labels.put(t.folderKey, t.folderLabel);
+        }
+        for (String tree : extraTrees) {
+            String key = "tree:" + tree;
+            if (!counts.containsKey(key)) {
+                counts.put(key, 0);
+                labels.put(key, friendlyTreeLabel(tree));
+            }
+        }
+
+        List<String> keys = new ArrayList<>(counts.keySet());
+        Collections.sort(keys, (a, b) -> labels.get(a).compareToIgnoreCase(labels.get(b)));
+
+        if (keys.isEmpty()) {
+            TextView emptyTv = new TextView(this);
+            emptyTv.setText("No se encontraron carpetas todavía. Pulsa «+ Buscar carpeta» para elegir una.");
+            emptyTv.setTextColor(p.muted);
+            emptyTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            emptyTv.setPadding(dp(4), dp(14), dp(4), dp(8));
+            settingsContent.addView(emptyTv);
+        } else {
+            for (String key : keys) {
+                boolean enabled = !hiddenFolders.contains(key);
+                LinearLayout row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setPadding(dp(12), dp(10), dp(12), dp(10));
+                row.setBackground(pill(cardFill, 18));
+
+                FrameLayout iconWrap = makeIconCircle(IconView.FOLDER, 18);
+                ((IconView) iconWrap.getTag()).setIcon(IconView.FOLDER, enabled ? p.primary : p.muted);
+                row.addView(iconWrap, new LinearLayout.LayoutParams(dp(34), dp(34)));
+
+                LinearLayout info = new LinearLayout(this);
+                info.setOrientation(LinearLayout.VERTICAL);
+                info.setPadding(dp(8), 0, dp(8), 0);
+                TextView fName = new TextView(this);
+                fName.setText(labels.get(key));
+                fName.setSingleLine(true);
+                fName.setEllipsize(TextUtils.TruncateAt.END);
+                fName.setTextColor(enabled ? p.on : p.muted);
+                fName.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+                fName.setTypeface(Typeface.DEFAULT_BOLD);
+
+                int n = counts.get(key);
+                TextView fSub = new TextView(this);
+                fSub.setText(n == 1 ? "1 canción" : n + " canciones");
+                fSub.setTextColor(p.muted);
+                fSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+                info.addView(fName);
+                info.addView(fSub);
+                row.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                TextView badge = makePillBtn(enabled ? "Activa" : "Oculta", 12, 6, 11);
+                badge.setBackground(pill(enabled ? p.container : p.s3, 99));
+                badge.setTextColor(enabled ? p.primary : p.muted);
+                row.addView(badge);
+
+                row.setOnClickListener(v -> {
+                    if (hiddenFolders.contains(key)) hiddenFolders.remove(key);
+                    else hiddenFolders.add(key);
+                    prefs.edit().putStringSet("hidden_folders", new HashSet<>(hiddenFolders)).apply();
+                    filterTracks();
+                    rebuildSettingsContent();
+                });
+
+                LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                rLp.setMargins(0, dp(9), 0, 0);
+                settingsContent.addView(row, rLp);
+            }
+        }
+
+        TextView clearCacheBtn = makePillBtn("Limpiar caché de portadas extraídas", 14, 10, 12);
+        clearCacheBtn.setBackground(pill(cardFill, 99));
+        clearCacheBtn.setTextColor(p.muted);
+        clearCacheBtn.setOnClickListener(v -> {
+            File dir = rustCoverDir();
+            File[] children = dir.listFiles();
+            if (children != null) {
+                for (File f : children) f.delete();
+            }
+            noArtIds.clear();
+            thumbCache.clear();
+            fullArtCache.clear();
+            if (currentTrack != null) {
+                bindArt(currentTrack, bigArt, bigArtLetter, true);
+                bindMiniDisc(currentTrack);
+            }
+            adapter.notifyDataSetChanged();
+        });
+        LinearLayout.LayoutParams ccLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ccLp.setMargins(0, dp(16), 0, 0);
+        settingsContent.addView(clearCacheBtn, ccLp);
+
+        TextView foot = new TextView(this);
+        foot.setText(rustReady ? "Onda 8.0 · Núcleo nativo Rust activo" : "Onda 8.0 · Modo respaldo nativo");
+        foot.setTextColor(p.muted);
+        foot.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        foot.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams fLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        fLp.setMargins(0, dp(18), 0, 0);
+        settingsContent.addView(foot, fLp);
+    }
+
+    private LinearLayout makeToggleRow(String title, String subtitle, String pillText, boolean active, Palette p, int cardFill) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(12), dp(10), dp(12), dp(10));
+        row.setBackground(pill(cardFill, 18));
+
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        TextView t = new TextView(this);
+        t.setText(title);
+        t.setTextColor(p.on);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        t.setTypeface(Typeface.DEFAULT_BOLD);
+        TextView s = new TextView(this);
+        s.setText(subtitle);
+        s.setTextColor(p.muted);
+        s.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        texts.addView(t);
+        texts.addView(s);
+        row.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView badge = makePillBtn(pillText, 12, 6, 11);
+        badge.setBackground(pill(active ? p.container : p.s3, 99));
+        badge.setTextColor(active ? p.primary : p.muted);
+        row.addView(badge);
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, 0, 0, dp(9));
+        row.setLayoutParams(lp);
+        return row;
+    }
+
+    private String friendlyTreeLabel(String treeUriStr) {
+        try {
+            String docId = DocumentsContract.getTreeDocumentId(Uri.parse(treeUriStr));
+            int colon = docId.indexOf(':');
+            if (colon >= 0 && colon + 1 < docId.length()) {
+                return docId.substring(colon + 1);
+            }
+            return docId;
+        } catch (Exception e) {
+            return "Carpeta añadida";
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_PICK_BG && resultCode == RESULT_OK && data != null && data.getData() != null) {
+            final Uri picked = data.getData();
+            artPool.execute(() -> {
+                try (InputStream is = getContentResolver().openInputStream(picked)) {
+                    Bitmap raw = BitmapFactory.decodeStream(is);
+                    if (raw != null) {
+                        int maxDim = 1600;
+                        float scale = Math.min(1f, (float) maxDim / Math.max(raw.getWidth(), raw.getHeight()));
+                        Bitmap hd = scale < 1f
+                            ? Bitmap.createScaledBitmap(raw, Math.round(raw.getWidth() * scale), Math.round(raw.getHeight() * scale), true)
+                            : raw;
+                        try (FileOutputStream out = new FileOutputStream(customBgFile())) {
+                            hd.compress(Bitmap.CompressFormat.JPEG, 90, out);
+                        }
+                        ui.post(() -> {
+                            loadSavedCustomBackground();
+                            applyPalette();
+                            if (settingsView.getVisibility() == View.VISIBLE) {
+                                rebuildSettingsContent();
+                            }
+                        });
+                    }
+                } catch (Exception ignored) {}
+            });
+            return;
+        }
+        if (requestCode == REQ_PICK_FOLDER && resultCode == RESULT_OK && data != null && data.getData() != null) {
+            Uri tree = data.getData();
+            try {
+                getContentResolver().takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } catch (Exception ignored) {}
+            extraTrees.add(tree.toString());
+            hiddenFolders.remove("tree:" + tree.toString());
+            prefs.edit()
+                .putStringSet("extra_trees", new HashSet<>(extraTrees))
+                .putStringSet("hidden_folders", new HashSet<>(hiddenFolders))
+                .apply();
+            loadDeviceMusic();
+            return;
+        }
+        if (requestCode == REQ_PICK_COVER && resultCode == RESULT_OK && data != null && data.getData() != null && currentTrack != null) {
+            final Uri picked = data.getData();
+            final Track targetTrack = currentTrack;
+            artPool.execute(() -> {
+                try (InputStream is = getContentResolver().openInputStream(picked)) {
+                    Bitmap raw = BitmapFactory.decodeStream(is);
+                    if (raw != null) {
+                        int maxDim = 1200;
+                        float scale = Math.min(1f, (float) maxDim / Math.max(raw.getWidth(), raw.getHeight()));
+                        Bitmap hd = scale < 1f
+                            ? Bitmap.createScaledBitmap(raw, Math.round(raw.getWidth() * scale), Math.round(raw.getHeight() * scale), true)
+                            : raw;
+                        try (FileOutputStream out = new FileOutputStream(customCoverFile(targetTrack.id))) {
+                            hd.compress(Bitmap.CompressFormat.JPEG, 92, out);
+                        }
+                        noArtIds.remove(targetTrack.id);
+                        fullArtCache.put(targetTrack.id, hd);
+                        thumbCache.remove(targetTrack.id);
+                        ui.post(() -> {
+                            if (currentTrack != null && currentTrack.id == targetTrack.id) {
+                                applyArtBitmap(bigArt, bigArtLetter, hd, true);
+                                bindMiniDisc(targetTrack);
+                            }
+                            adapter.notifyDataSetChanged();
+                        });
+                    }
+                } catch (Exception ignored) {}
+            });
+        }
+    }
+
+    private void openPlayerScreen() {
+        playerView.setVisibility(View.VISIBLE);
+        playerView.setTranslationY(dp(56));
+        playerView.setAlpha(0f);
+        playerView.animate().translationY(0f).alpha(1f).setDuration(250).setInterpolator(new OvershootInterpolator(0.85f)).start();
+        libraryView.setVisibility(View.GONE);
+        settingsView.setVisibility(View.GONE);
+        miniBar.setVisibility(View.GONE);
+    }
+
+    private void closePlayerScreen() {
+        libraryView.setVisibility(View.VISIBLE);
+        if (currentTrack != null) miniBar.setVisibility(View.VISIBLE);
+        playerView.setVisibility(View.GONE);
+    }
+
+    private void applyPlaybackSpeed() {
+        if (mp != null && Build.VERSION.SDK_INT >= 23) {
+            try {
+                PlaybackParams params = mp.getPlaybackParams();
+                params.setSpeed(speeds[speedIdx]);
+                mp.setPlaybackParams(params);
+            } catch (Exception ignored) {}
+        }
+    }
+
+    private void animateArtState() {
+        float target = isPlaying ? 1.0f : 0.91f;
+        bigArtWrap.animate().scaleX(target).scaleY(target).setDuration(280).setInterpolator(new OvershootInterpolator(1.15f)).start();
+        waveSeek.setPlaying(isPlaying);
+        miniDisc.setSpinning(isPlaying);
+        Palette p = palettes[themeIdx];
+        playIcon.setIcon(isPlaying ? IconView.PAUSE : IconView.PLAY, p.onPrimary);
+        miniPlayIcon.setIcon(isPlaying ? IconView.PAUSE : IconView.PLAY, p.onPrimary);
+    }
+
+    private void applyPalette() {
+        Palette p = palettes[themeIdx];
+        boolean hasBg = (customBgBitmap != null);
+        root.setBackgroundColor(p.bg);
+        if (hasBg) {
+            int alpha = Math.round((bgDimPct / 100f) * 255f);
+            customBgScrim.setBackgroundColor(Color.argb(alpha, 8, 8, 12));
+        }
+        libraryView.setBackgroundColor(hasBg ? Color.TRANSPARENT : p.bg);
+        settingsView.setBackgroundColor(hasBg ? Color.TRANSPARENT : p.bg);
+        playerView.setBackgroundColor(hasBg ? Color.TRANSPARENT : p.bg);
+
+        int s1Fill = hasBg ? withAlpha(p.s1, 224) : p.s1;
+        int s2Fill = hasBg ? withAlpha(p.s2, 224) : p.s2;
+        int s3Fill = hasBg ? withAlpha(p.s3, 236) : p.s3;
+
+        searchBox.setBackground(pill(s1Fill, 99));
+        searchBox.setTextColor(p.on);
+        searchBox.setHintTextColor(p.muted);
+
+        tabAll.setBackground(pill(activeTab == 0 ? p.primary : s1Fill, 99));
+        tabAll.setTextColor(activeTab == 0 ? p.onPrimary : p.muted);
+        tabFavs.setBackground(pill(activeTab == 1 ? p.primary : s1Fill, 99));
+        tabFavs.setTextColor(activeTab == 1 ? p.onPrimary : p.muted);
+
+        settingsBtnWrap.setBackground(pill(s2Fill, 99));
+        settingsBtnIcon.setIcon(IconView.GEAR, p.on);
+        settingsBackWrap.setBackground(pill(s2Fill, 99));
+        settingsBackIcon.setIcon(IconView.BACK, p.on);
+        settingsTitleTv.setTextColor(p.on);
+
+        miniBar.setBackground(pill(s3Fill, 99));
+        miniDisc.setColors(p.primary, p.container, p.bg);
+        miniTitle.setTextColor(p.on);
+        miniArtist.setTextColor(p.muted);
+        miniPlayWrap.setBackground(pill(p.primary, 99));
+        miniPlayIcon.setIcon(isPlaying ? IconView.PAUSE : IconView.PLAY, p.onPrimary);
+
+        backBtnWrap.setBackground(pill(s2Fill, 99));
+        backIcon.setIcon(IconView.CHEVRON_DOWN, p.on);
+        favBtnWrap.setBackground(pill(s2Fill, 99));
+        boolean isFav = currentTrack != null && favIds.contains(String.valueOf(currentTrack.id));
+        favIcon.setIcon(isFav ? IconView.HEART_FILLED : IconView.HEART_OUTLINE, isFav ? p.tertiary : p.muted);
+
+        bigArtWrap.setBackground(pill(p.container, 28));
+        bigArtLetter.setTextColor(p.primary);
+        nowAlbum.setTextColor(p.muted);
+        nowTitle.setTextColor(p.on);
+        nowArtist.setTextColor(p.muted);
+        curTimeTv.setTextColor(p.muted);
+        totTimeTv.setTextColor(p.muted);
+        waveSeek.setColors(p.primary, s3Fill);
+
+        prevWrap.setBackground(pill(s2Fill, 99));
+        prevIcon.setIcon(IconView.PREV, p.on);
+        rewWrap.setBackground(pill(s2Fill, 99));
+        rewIcon.setIcon(IconView.REW10, p.on);
+        playWrap.setBackground(pill(p.primary, isPlaying ? 99 : 22));
+        playIcon.setIcon(isPlaying ? IconView.PAUSE : IconView.PLAY, p.onPrimary);
+        fwdWrap.setBackground(pill(s2Fill, 99));
+        fwdIcon.setIcon(IconView.FWD10, p.on);
+        nextWrap.setBackground(pill(s2Fill, 99));
+        nextIcon.setIcon(IconView.NEXT, p.on);
+
+        shuffleWrap.setBackground(pill(shuffle ? p.container : s2Fill, 99));
+        shuffleIcon.setIcon(IconView.SHUFFLE, shuffle ? p.primary : p.muted);
+        repeatWrap.setBackground(pill(repeat ? p.container : s2Fill, 99));
+        repeatIcon.setIcon(IconView.REPEAT, repeat ? p.primary : p.muted);
+        speedBtn.setBackground(pill(s2Fill, 99));
+        speedBtn.setTextColor(p.on);
+        adapter.notifyDataSetChanged();
+    }
+
+    private boolean isAudioFileName(String name) {
+        if (name == null) return false;
+        String low = name.toLowerCase(Locale.US);
+        return low.endsWith(".mp3") || low.endsWith(".flac") || low.endsWith(".m4a")
+            || low.endsWith(".aac") || low.endsWith(".ogg") || low.endsWith(".opus")
+            || low.endsWith(".wav");
+    }
+
+    private void scanTreeFolder(Uri treeUri, String parentDocId, int depth, String folderKey, String folderLabel, List<Track> out, Set<String> seenNames) {
+        if (depth > 4) return;
+        ContentResolver cr = getContentResolver();
+        Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId);
+        String[] cols = new String[]{
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE
+        };
+        try (Cursor c = cr.query(childrenUri, cols, null, null, null)) {
+            if (c == null) return;
+            while (c.moveToNext()) {
+                String docId = c.getString(0);
+                String name = c.getString(1);
+                String mime = c.getString(2);
+                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                    scanTreeFolder(treeUri, docId, depth + 1, folderKey, folderLabel, out, seenNames);
+                } else if ((mime != null && mime.startsWith("audio/")) || isAudioFileName(name)) {
+                    Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
+                    String sig = (name != null ? name : docId).toLowerCase(Locale.US);
+                    if (seenNames.contains(sig)) continue;
+                    seenNames.add(sig);
+
+                    Track t = new Track();
+                    t.id = -Math.abs((long) docUri.toString().hashCode()) - 1L;
+                    t.uri = docUri;
+                    t.filePath = null;
+                    t.folderKey = folderKey;
+                    t.folderLabel = folderLabel;
+                    String fallbackTitle = name != null ? name : "Pista";
+                    int dot = fallbackTitle.lastIndexOf('.');
+                    if (dot > 0) fallbackTitle = fallbackTitle.substring(0, dot);
+                    t.title = fallbackTitle;
+                    t.artist = "Desconocido";
+                    t.album = folderLabel;
+                    t.durationMs = 0L;
+
+                    MediaMetadataRetriever mmr = new MediaMetadataRetriever();
+                    try {
+                        mmr.setDataSource(MainActivity.this, docUri);
+                        String mt = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE);
+                        String ma = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST);
+                        String mal = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM);
+                        String md = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
+                        if (mt != null && !mt.trim().isEmpty()) t.title = mt.trim();
+                        if (ma != null && !ma.trim().isEmpty()) t.artist = ma.trim();
+                        if (mal != null && !mal.trim().isEmpty()) t.album = mal.trim();
+                        if (md != null) t.durationMs = Long.parseLong(md);
+                    } catch (Exception ignored) {
+                    } finally {
+                        try { mmr.release(); } catch (Exception ignored) {}
+                    }
+                    out.add(t);
+                }
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void loadDeviceMusic() {
+        final Set<String> treesSnapshot = new HashSet<>(extraTrees);
+        artPool.execute(() -> {
+            List<Track> loaded = new ArrayList<>();
+            Set<String> seenFileNames = new HashSet<>();
+            ContentResolver cr = getContentResolver();
+            Uri col = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI;
+            String[] proj = new String[]{
+                MediaStore.Audio.Media._ID,
+                MediaStore.Audio.Media.TITLE,
+                MediaStore.Audio.Media.ARTIST,
+                MediaStore.Audio.Media.ALBUM,
+                MediaStore.Audio.Media.DURATION,
+                MediaStore.Audio.Media.DATA
+            };
+            String sel = MediaStore.Audio.Media.IS_MUSIC + "!=0";
+            try (Cursor c = cr.query(col, proj, sel, null, MediaStore.Audio.Media.TITLE + " ASC")) {
+                if (c != null) {
+                    while (c.moveToNext()) {
+                        Track t = new Track();
+                        t.id = c.getLong(0);
+                        t.uri = ContentUris.withAppendedId(col, t.id);
+                        t.title = c.getString(1) != null ? c.getString(1) : "Pista";
+                        t.artist = c.getString(2) != null ? c.getString(2) : "Desconocido";
+                        t.album = c.getString(3) != null ? c.getString(3) : "Álbum";
+                        t.durationMs = c.getLong(4);
+                        t.filePath = c.getString(5);
+                        if (t.filePath != null) {
+                            File f = new File(t.filePath);
+                            seenFileNames.add(f.getName().toLowerCase(Locale.US));
+                            File parent = f.getParentFile();
+                            t.folderKey = parent != null ? parent.getAbsolutePath() : "internal";
+                            t.folderLabel = parent != null ? parent.getName() : "Almacenamiento";
+                        } else {
+                            t.folderKey = "internal";
+                            t.folderLabel = "Almacenamiento";
+                        }
+                        loaded.add(t);
+                    }
+                }
+            } catch (Exception ignored) {}
+
+            for (String treeStr : treesSnapshot) {
+                try {
+                    Uri treeUri = Uri.parse(treeStr);
+                    String rootDoc = DocumentsContract.getTreeDocumentId(treeUri);
+                    scanTreeFolder(treeUri, rootDoc, 0, "tree:" + treeStr, friendlyTreeLabel(treeStr), loaded, seenFileNames);
+                } catch (Exception ignored) {}
+            }
+
+            ui.post(() -> {
+                allTracks.clear();
+                allTracks.addAll(loaded);
+                filterTracks();
+                if (settingsView.getVisibility() == View.VISIBLE) {
+                    rebuildSettingsContent();
+                }
+            });
+        });
+    }
+
+    private void filterTracks() {
+        shownTracks.clear();
+        for (Track t : allTracks) {
+            if (hiddenFolders.contains(t.folderKey)) continue;
+            if (activeTab == 1 && !favIds.contains(String.valueOf(t.id))) continue;
+            if (!query.isEmpty()) {
+                String hay = (t.title + " " + t.artist + " " + t.album).toLowerCase(Locale.US);
+                if (!hay.contains(query)) continue;
+            }
+            shownTracks.add(t);
+        }
+        adapter.notifyDataSetChanged();
+    }
+
+    private Bitmap decodeFileSampled(String path, int targetPx) {
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        BitmapFactory.decodeFile(path, bounds);
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
+
+        int sample = 1;
+        if (targetPx < 512) {
+            int maxSide = Math.max(bounds.outWidth, bounds.outHeight);
+            while (maxSide / (sample * 2) >= targetPx) {
+                sample *= 2;
+            }
+        }
+        BitmapFactory.Options opts = new BitmapFactory.Options();
+        opts.inPreferredConfig = targetPx >= 512 ? Bitmap.Config.ARGB_8888 : Bitmap.Config.RGB_565;
+        opts.inSampleSize = sample;
+        return BitmapFactory.decodeFile(path, opts);
+    }
+
+    private Bitmap decodeBytesSampled(byte[] data, int targetPx) {
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(data, 0, data.length, bounds);
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
+
+        int sample = 1;
+        if (targetPx < 512) {
+            int maxSide = Math.max(bounds.outWidth, bounds.outHeight);
+            while (maxSide / (sample * 2) >= targetPx) {
+                sample *= 2;
+            }
+        }
+        BitmapFactory.Options opts = new BitmapFactory.Options();
+        opts.inPreferredConfig = targetPx >= 512 ? Bitmap.Config.ARGB_8888 : Bitmap.Config.RGB_565;
+        opts.inSampleSize = sample;
+        return BitmapFactory.decodeByteArray(data, 0, data.length, opts);
+    }
+
+    // Strictly per-track artwork resolution: isolated per audio file and track ID.
+    private Bitmap decodeTrackArtOnly(Track t, int targetPx) {
+        File custom = customCoverFile(t.id);
+        if (custom.exists() && custom.length() > 0) {
+            Bitmap b = decodeFileSampled(custom.getAbsolutePath(), targetPx);
+            if (b != null) return b;
+        }
+
+        File rustCached = rustCoverFile(t.id);
+        if (rustCached.exists() && rustCached.length() > 32) {
+            Bitmap b = decodeFileSampled(rustCached.getAbsolutePath(), targetPx);
+            if (b != null) return b;
+        }
+
+        if (rustReady && !rustCached.exists()) {
+            int ok = 0;
+            if (t.filePath != null && !t.filePath.isEmpty()) {
+                ok = extractEmbeddedCover(t.filePath, rustCached.getAbsolutePath());
+            }
+            if (ok == 0) {
+                try (ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(t.uri, "r")) {
+                    if (pfd != null) {
+                        ok = extractEmbeddedCoverFd(pfd.getFd(), rustCached.getAbsolutePath());
+                    }
+                } catch (Exception ignored) {}
+            }
+            if (ok == 1 && rustCached.exists() && rustCached.length() > 32) {
+                Bitmap b = decodeFileSampled(rustCached.getAbsolutePath(), targetPx);
+                if (b != null) return b;
+            }
+        }
+
+        MediaMetadataRetriever mmr = new MediaMetadataRetriever();
+        try {
+            if (t.filePath != null && new File(t.filePath).canRead()) {
+                mmr.setDataSource(t.filePath);
+            } else {
+                mmr.setDataSource(MainActivity.this, t.uri);
+            }
+            byte[] data = mmr.getEmbeddedPicture();
+            if (data != null && data.length > 32) {
+                Bitmap b = decodeBytesSampled(data, targetPx);
+                if (b != null) return b;
+            }
+        } catch (Exception ignored) {
+        } finally {
+            try { mmr.release(); } catch (Exception ignored) {}
+        }
+
+        if (t.filePath != null) {
+            File audioFile = new File(t.filePath);
+            File dir = audioFile.getParentFile();
+            if (dir != null && dir.exists()) {
+                String stem = audioFile.getName();
+                int dot = stem.lastIndexOf('.');
+                if (dot > 0) {
+                    stem = stem.substring(0, dot);
+                    String[] exactSidecars = new String[]{stem + ".jpg", stem + ".png", stem + ".webp"};
+                    for (String name : exactSidecars) {
+                        File sidecar = new File(dir, name);
+                        if (sidecar.exists() && sidecar.length() > 32) {
+                            Bitmap b = decodeFileSampled(sidecar.getAbsolutePath(), targetPx);
+                            if (b != null) return b;
+                        }
+                    }
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private void bindMiniDisc(final Track t) {
+        final long expectedId = t.id;
+        final String letter = t.title.isEmpty() ? "♪" : t.title.substring(0, 1).toUpperCase(Locale.US);
+        miniDisc.setTag(expectedId);
+        Bitmap cached = thumbCache.get(expectedId);
+        if (cached != null) {
+            miniDisc.setArtwork(cached, letter);
+            return;
+        }
+        miniDisc.setArtwork(null, letter);
+        if (noArtIds.contains(expectedId)) return;
+        artPool.execute(() -> {
+            Bitmap bmp = decodeTrackArtOnly(t, 192);
+            if (bmp != null) {
+                thumbCache.put(expectedId, bmp);
+                final Bitmap ready = bmp;
+                ui.post(() -> {
+                    Object tag = miniDisc.getTag();
+                    if (tag instanceof Long && ((Long) tag).longValue() == expectedId) {
+                        miniDisc.setArtwork(ready, letter);
+                        if (currentTrack != null && currentTrack.id == expectedId) {
+                            pushMediaNotification();
+                        }
+                    }
+                });
+            } else {
+                noArtIds.add(expectedId);
+            }
+        });
+    }
+
+    private void applyArtBitmap(ImageView target, TextView fallbackLetter, Bitmap bmp, boolean heroView) {
+        if (heroView) {
+            int maxSide = Math.max(bmp.getWidth(), bmp.getHeight());
+            target.setScaleType(maxSide < 360 ? ImageView.ScaleType.FIT_CENTER : ImageView.ScaleType.CENTER_CROP);
+        } else {
+            target.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        }
+        target.setImageBitmap(bmp);
+        target.setVisibility(View.VISIBLE);
+        if (fallbackLetter != null) fallbackLetter.setVisibility(View.GONE);
+    }
+
+    private void bindArt(final Track t, final ImageView target, final TextView fallbackLetter, final boolean highRes) {
+        final long expectedId = t.id;
+        target.setTag(expectedId);
+        Map<Long, Bitmap> cache = highRes ? fullArtCache : thumbCache;
+        Bitmap cached = cache.get(expectedId);
+        if (cached != null) {
+            applyArtBitmap(target, fallbackLetter, cached, highRes);
+            return;
+        }
+        target.setImageDrawable(null);
+        target.setVisibility(View.GONE);
+        if (fallbackLetter != null) {
+            fallbackLetter.setText(t.title.isEmpty() ? "♪" : t.title.substring(0, 1).toUpperCase(Locale.US));
+            fallbackLetter.setVisibility(View.VISIBLE);
+        }
+        if (noArtIds.contains(expectedId)) {
+            return;
+        }
+        artPool.execute(() -> {
+            Bitmap bmp = decodeTrackArtOnly(t, highRes ? 1200 : 192);
+            if (bmp != null) {
+                cache.put(expectedId, bmp);
+                final Bitmap ready = bmp;
+                ui.post(() -> {
+                    Object tag = target.getTag();
+                    if (tag instanceof Long && ((Long) tag).longValue() == expectedId) {
+                        applyArtBitmap(target, fallbackLetter, ready, highRes);
+                    }
+                });
+            } else {
+                noArtIds.add(expectedId);
+            }
+        });
+    }
+
+    private void fadeVolume(final MediaPlayer player, final float from, final float to, final Runnable after) {
+        if (!smoothFade || player == null) {
+            if (player != null) {
+                try { player.setVolume(to, to); } catch (Exception ignored) {}
+            }
+            if (after != null) after.run();
+            return;
+        }
+        final int steps = 7;
+        for (int i = 1; i <= steps; i++) {
+            final int step = i;
+            ui.postDelayed(() -> {
+                try {
+                    float v = from + ((to - from) * step) / steps;
+                    player.setVolume(v, v);
+                    if (step == steps && after != null) after.run();
+                } catch (Exception ignored) {}
+            }, step * 28L);
+        }
+    }
+
+    private void pushMediaNotification() {
+        if (currentTrack == null) return;
+        Bitmap art = thumbCache.get(currentTrack.id);
+        if (art == null) art = fullArtCache.get(currentTrack.id);
+        PlaybackService.syncNotification(this, currentTrack.title, currentTrack.artist, isPlaying, art);
+    }
+
+    private void playTrack(Track t, boolean openScreen) {
+        currentTrack = t;
+        try {
+            if (mp != null) {
+                mp.reset();
+            } else {
+                mp = new MediaPlayer();
+            }
+            mp.setDataSource(this, t.uri);
+            mp.setLooping(repeat);
+            mp.setOnPreparedListener(player -> {
+                applyPlaybackSpeed();
+                player.setVolume(smoothFade ? 0.05f : 1f, smoothFade ? 0.05f : 1f);
+                player.start();
+                fadeVolume(player, 0.05f, 1f, null);
+                isPlaying = true;
+                totTimeTv.setText(fmt(player.getDuration()));
+                waveSeek.setMax(Math.max(1, player.getDuration()));
+                animateArtState();
+                applyPalette();
+                pushMediaNotification();
+            });
+            mp.setOnCompletionListener(player -> {
+                if (!repeat) skipTrack(1);
+            });
+            mp.prepareAsync();
+        } catch (Exception ignored) {}
+
+        nowTitle.setText(t.title);
+        nowArtist.setText(t.artist);
+        nowAlbum.setText(t.album);
+        miniTitle.setText(t.title);
+        miniArtist.setText(t.artist);
+        bindArt(t, bigArt, bigArtLetter, true);
+        bindMiniDisc(t);
+        if (openScreen) openPlayerScreen();
+        else if (libraryView.getVisibility() == View.VISIBLE) miniBar.setVisibility(View.VISIBLE);
+        applyPalette();
+    }
+
+    private void togglePlayPause() {
+        if (mp == null || currentTrack == null) return;
+        try {
+            if (mp.isPlaying()) {
+                isPlaying = false;
+                animateArtState();
+                applyPalette();
+                pushMediaNotification();
+                final MediaPlayer activeMp = mp;
+                fadeVolume(activeMp, 1f, 0f, () -> {
+                    try {
+                        if (!isPlaying && activeMp.isPlaying()) activeMp.pause();
+                        activeMp.setVolume(1f, 1f);
+                    } catch (Exception ignored) {}
+                });
+            } else {
+                mp.setVolume(smoothFade ? 0.05f : 1f, smoothFade ? 0.05f : 1f);
+                mp.start();
+                fadeVolume(mp, 0.05f, 1f, null);
+                isPlaying = true;
+                animateArtState();
+                applyPalette();
+                pushMediaNotification();
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void seekDelta(int deltaMs) {
+        if (mp == null) return;
+        try {
+            int next = Math.max(0, Math.min(mp.getDuration(), mp.getCurrentPosition() + deltaMs));
+            mp.seekTo(next);
+            waveSeek.setProgress(next);
+            curTimeTv.setText(fmt(next));
+        } catch (Exception ignored) {}
+    }
+
+    private void skipTrack(int dir) {
+        List<Track> queue = shownTracks.isEmpty() ? allTracks : shownTracks;
+        if (queue.isEmpty()) return;
+        int idx = 0;
+        for (int i = 0; i < queue.size(); i++) {
+            if (currentTrack != null && queue.get(i).id == currentTrack.id) { idx = i; break; }
+        }
+        int nextIdx = (shuffle && queue.size() > 1)
+            ? (idx + 1 + rng.nextInt(queue.size() - 1)) % queue.size()
+            : (idx + dir + queue.size()) % queue.size();
+        playTrack(queue.get(nextIdx), false);
+    }
+
+    private void toggleFavorite() {
+        if (currentTrack == null) return;
+        String key = String.valueOf(currentTrack.id);
+        if (favIds.contains(key)) favIds.remove(key);
+        else favIds.add(key);
+        prefs.edit().putStringSet("favs", new HashSet<>(favIds)).apply();
+        filterTracks();
+        applyPalette();
+    }
+
+    class TrackAdapter extends BaseAdapter {
+        public int getCount() { return shownTracks.size(); }
+        public Object getItem(int pos) { return shownTracks.get(pos); }
+        public long getItemId(int pos) { return shownTracks.get(pos).id; }
+        public View getView(int pos, View convertView, ViewGroup parent) {
+            Palette p = palettes[themeIdx];
+            Track t = shownTracks.get(pos);
+            LinearLayout row = new LinearLayout(MainActivity.this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(10), dp(8), dp(10), dp(8));
+            boolean active = currentTrack != null && currentTrack.id == t.id;
+            int baseColor = active ? p.container : p.s2;
+            row.setBackground(pill(customBgBitmap != null ? withAlpha(baseColor, 224) : baseColor, 20));
+
+            FrameLayout thumbBox = new FrameLayout(MainActivity.this);
+            thumbBox.setBackground(pill(p.s3, 12));
+            thumbBox.setClipToOutline(true);
+            TextView letter = new TextView(MainActivity.this);
+            letter.setGravity(Gravity.CENTER);
+            letter.setTextColor(p.primary);
+            letter.setTypeface(Typeface.DEFAULT_BOLD);
+            thumbBox.addView(letter, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            ImageView iv = new ImageView(MainActivity.this);
+            iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            thumbBox.addView(iv, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            row.addView(thumbBox, new LinearLayout.LayoutParams(dp(44), dp(44)));
+            bindArt(t, iv, letter, false);
+
+            LinearLayout texts = new LinearLayout(MainActivity.this);
+            texts.setOrientation(LinearLayout.VERTICAL);
+            texts.setPadding(dp(12), 0, dp(8), 0);
+            TextView title = new TextView(MainActivity.this);
+            title.setText(t.title);
+            title.setSingleLine(true);
+            title.setEllipsize(TextUtils.TruncateAt.END);
+            title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            title.setTypeface(Typeface.DEFAULT_BOLD);
+            title.setTextColor(p.on);
+            TextView sub = new TextView(MainActivity.this);
+            sub.setText(t.artist + " · " + fmt(t.durationMs));
+            sub.setSingleLine(true);
+            sub.setEllipsize(TextUtils.TruncateAt.END);
+            sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+            sub.setTextColor(p.muted);
+            texts.addView(title);
+            texts.addView(sub);
+            row.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            return row;
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int req, String[] perms, int[] res) {
+        loadDeviceMusic();
+    }
+
+    @Override
+    protected void onDestroy() {
+        ui.removeCallbacks(ticker);
+        artPool.shutdownNow();
+        if (!isPlaying && mp != null) {
+            try { mp.release(); } catch (Exception ignored) {}
+            mp = null;
+        }
+        super.onDestroy();
+    }
+}
