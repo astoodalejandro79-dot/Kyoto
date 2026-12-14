@@ -63,6 +63,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.text.Normalizer;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import org.json.JSONArray;
@@ -675,6 +676,7 @@ public class MainActivity extends Activity {
     private final Map<Long, Bitmap> thumbCache = new HashMap<>();
     private final Map<Long, Bitmap> fullArtCache = new HashMap<>();
     private final Set<Long> noArtIds = new HashSet<>();
+    private final Set<String> blockedOnlineCoverIds = new HashSet<>();
     private final ExecutorService artPool = Executors.newFixedThreadPool(2);
     private final ExecutorService netPool = Executors.newFixedThreadPool(2);
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -729,8 +731,32 @@ public class MainActivity extends Activity {
     private IconView lyricsIcon;
     private TextView updateBanner;
     private String latestReleaseUrl = "https://github.com/astoodalejandro79-dot/Onda-Player/releases/latest";
+    private static final class LyricLine {
+        final int timeMs;
+        final String text;
+        TextView view;
+        LyricLine(int timeMs, String text) {
+            this.timeMs = timeMs;
+            this.text = text;
+        }
+    }
+
     private LinearLayout lyricsPanel;
     private TextView lyricsBodyTv;
+    private TextView lyricsTitleTv;
+    private TextView lyricsArtistTv;
+    private TextView lyricsModeBadge;
+    private ScrollView lyricsScroll;
+    private LinearLayout lyricsLinesBox;
+    private TextView lyricsCurTimeTv;
+    private TextView lyricsTotTimeTv;
+    private View lyricsProgFill;
+    private FrameLayout lyricsPlayWrap;
+    private IconView lyricsPlayIcon;
+    private final List<LyricLine> activeLyricLines = new ArrayList<>();
+    private boolean lyricsSynced = false;
+    private int lastActiveLyricIdx = -1;
+    private long lastUserLyricTouchMs = 0L;
     private FrameLayout splashOverlay;
     private FrameLayout bigArtWrap;
     private TextView nowTitle;
@@ -785,6 +811,7 @@ public class MainActivity extends Activity {
                         waveSeek.setProgress(pos);
                         curTimeTv.setText(fmt(pos));
                         totTimeTv.setText(fmt(dur));
+                        updateSyncedLyricsProgress(pos, dur);
                     }
                 } catch (Exception ignored) {}
             }
@@ -833,7 +860,7 @@ public class MainActivity extends Activity {
     }
 
     private File rustCoverDir() {
-        File dir = new File(getFilesDir(), "rust_art_v5");
+        File dir = new File(getFilesDir(), "rust_art_v6");
         if (!dir.exists()) dir.mkdirs();
         return dir;
     }
@@ -842,8 +869,18 @@ public class MainActivity extends Activity {
         return new File(rustCoverDir(), trackId + ".img");
     }
 
+    private File onlineCoverDir() {
+        File dir = new File(getFilesDir(), "online_covers_v1");
+        if (!dir.exists()) dir.mkdirs();
+        return dir;
+    }
+
+    private File onlineCoverFile(long trackId) {
+        return new File(onlineCoverDir(), trackId + ".img");
+    }
+
     private File lyricsFile(long trackId) {
-        File dir = new File(getFilesDir(), "lyrics");
+        File dir = new File(getFilesDir(), "lyrics_v5");
         if (!dir.exists()) dir.mkdirs();
         return new File(dir, trackId + ".txt");
     }
@@ -857,6 +894,8 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         prefs = getSharedPreferences("onda_native", MODE_PRIVATE);
+        Set<String> savedBlockedCovers = prefs.getStringSet("blocked_online_covers", null);
+        if (savedBlockedCovers != null) blockedOnlineCoverIds.addAll(savedBlockedCovers);
         themeIdx = prefs.getInt("theme", 0) % palettes.length;
         bgDimPct = prefs.getInt("bg_dim", 65);
         smoothFade = prefs.getBoolean("smooth_fade", true);
@@ -1153,26 +1192,10 @@ public class MainActivity extends Activity {
         oaLp.setMargins(dp(10), 0, 0, dp(10));
         onlineArtBtn.setOnClickListener(v -> {
             if (currentTrack != null) {
-                fetchOnlineCoverForTrack(currentTrack, true);
+                toggleOnlineCoverForTrack(currentTrack);
             }
         });
         bigArtWrap.addView(onlineArtBtn, oaLp);
-
-        lyricsPanel = new LinearLayout(this);
-        lyricsPanel.setOrientation(LinearLayout.VERTICAL);
-        lyricsPanel.setPadding(dp(16), dp(42), dp(16), dp(42));
-        lyricsPanel.setBackgroundColor(Color.parseColor("#E8141218"));
-        lyricsPanel.setVisibility(View.GONE);
-        ScrollView lyrScroll = new ScrollView(this);
-        lyricsBodyTv = new TextView(this);
-        lyricsBodyTv.setTextColor(Color.WHITE);
-        lyricsBodyTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
-        lyricsBodyTv.setLineSpacing(dp(4), 1.0f);
-        lyricsBodyTv.setGravity(Gravity.CENTER_HORIZONTAL);
-        lyricsBodyTv.setText("Buscando letra...");
-        lyrScroll.addView(lyricsBodyTv);
-        lyricsPanel.addView(lyrScroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        bigArtWrap.addView(lyricsPanel, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         bigArtWrap.setClipToOutline(true);
 
@@ -1265,6 +1288,110 @@ public class MainActivity extends Activity {
         playerView.addView(utilRow, urLp);
 
         root.addView(playerView, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        lyricsPanel = new LinearLayout(this);
+        lyricsPanel.setOrientation(LinearLayout.VERTICAL);
+        lyricsPanel.setPadding(dp(20), dp(18), dp(20), dp(22));
+        lyricsPanel.setVisibility(View.GONE);
+        lyricsPanel.setClickable(true);
+        lyricsPanel.setFocusable(true);
+
+        LinearLayout lyrTopBar = new LinearLayout(this);
+        lyrTopBar.setOrientation(LinearLayout.HORIZONTAL);
+        lyrTopBar.setGravity(Gravity.CENTER_VERTICAL);
+        FrameLayout lyrCloseWrap = makeIconCircle(IconView.CHEVRON_DOWN, 22);
+        lyrCloseWrap.setBackground(pill(Color.parseColor("#24FFFFFF"), 99));
+        ((IconView) lyrCloseWrap.getTag()).setIcon(IconView.CHEVRON_DOWN, Color.WHITE);
+        lyrCloseWrap.setOnClickListener(v -> toggleLyricsPanel());
+        lyrTopBar.addView(lyrCloseWrap, new LinearLayout.LayoutParams(dp(40), dp(40)));
+
+        LinearLayout lyrMetaCol = new LinearLayout(this);
+        lyrMetaCol.setOrientation(LinearLayout.VERTICAL);
+        lyrMetaCol.setPadding(dp(12), 0, dp(10), 0);
+        lyricsTitleTv = new TextView(this);
+        lyricsTitleTv.setTextColor(Color.WHITE);
+        lyricsTitleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f);
+        lyricsTitleTv.setTypeface(Typeface.DEFAULT_BOLD);
+        lyricsTitleTv.setSingleLine(true);
+        lyricsTitleTv.setEllipsize(TextUtils.TruncateAt.END);
+        lyrMetaCol.addView(lyricsTitleTv);
+
+        lyricsArtistTv = new TextView(this);
+        lyricsArtistTv.setTextColor(Color.parseColor("#B8FFFFFF"));
+        lyricsArtistTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        lyricsArtistTv.setSingleLine(true);
+        lyricsArtistTv.setEllipsize(TextUtils.TruncateAt.END);
+        lyrMetaCol.addView(lyricsArtistTv);
+        lyrTopBar.addView(lyrMetaCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        lyricsModeBadge = makePillBtn("Letra", 10, 5, 11);
+        lyricsModeBadge.setTextColor(Color.WHITE);
+        lyricsModeBadge.setBackground(pill(Color.parseColor("#28FFFFFF"), 99));
+        lyrTopBar.addView(lyricsModeBadge);
+        lyricsPanel.addView(lyrTopBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        lyricsScroll = new ScrollView(this);
+        lyricsScroll.setVerticalScrollBarEnabled(false);
+        lyricsScroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        lyricsScroll.setOnTouchListener((v, ev) -> {
+            lastUserLyricTouchMs = System.currentTimeMillis();
+            return false;
+        });
+
+        lyricsLinesBox = new LinearLayout(this);
+        lyricsLinesBox.setOrientation(LinearLayout.VERTICAL);
+        lyricsLinesBox.setPadding(dp(4), dp(72), dp(4), dp(120));
+
+        lyricsBodyTv = new TextView(this);
+        lyricsBodyTv.setTextColor(Color.parseColor("#E6FFFFFF"));
+        lyricsBodyTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f);
+        lyricsBodyTv.setTypeface(Typeface.DEFAULT_BOLD);
+        lyricsBodyTv.setLineSpacing(dp(8), 1.08f);
+        lyricsBodyTv.setText("Buscando letra...");
+        lyricsLinesBox.addView(lyricsBodyTv);
+
+        lyricsScroll.addView(lyricsLinesBox, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams lsLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        lsLp.setMargins(0, dp(10), 0, dp(10));
+        lyricsPanel.addView(lyricsScroll, lsLp);
+
+        FrameLayout lyrProgTrack = new FrameLayout(this);
+        lyrProgTrack.setBackground(pill(Color.parseColor("#33FFFFFF"), 99));
+        lyricsProgFill = new View(this);
+        lyricsProgFill.setBackground(pill(Color.WHITE, 99));
+        lyrProgTrack.addView(lyricsProgFill, new FrameLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT));
+        lyricsPanel.addView(lyrProgTrack, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(4)));
+
+        LinearLayout lyrBottomBar = new LinearLayout(this);
+        lyrBottomBar.setOrientation(LinearLayout.HORIZONTAL);
+        lyrBottomBar.setGravity(Gravity.CENTER_VERTICAL);
+        lyrBottomBar.setPadding(0, dp(10), 0, 0);
+
+        lyricsCurTimeTv = new TextView(this);
+        lyricsCurTimeTv.setTextColor(Color.parseColor("#B8FFFFFF"));
+        lyricsCurTimeTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        lyricsCurTimeTv.setText("0:00");
+        lyrBottomBar.addView(lyricsCurTimeTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        lyricsPlayWrap = makeIconCircle(IconView.PLAY, 24);
+        lyricsPlayIcon = (IconView) lyricsPlayWrap.getTag();
+        lyricsPlayWrap.setBackground(pill(Color.WHITE, 99));
+        lyricsPlayIcon.setIcon(IconView.PLAY, Color.parseColor("#141218"));
+        lyricsPlayWrap.setOnClickListener(v -> {
+            togglePlayPause();
+            syncLyricsPlayButton();
+        });
+        lyrBottomBar.addView(lyricsPlayWrap, new LinearLayout.LayoutParams(dp(50), dp(50)));
+
+        lyricsTotTimeTv = new TextView(this);
+        lyricsTotTimeTv.setTextColor(Color.parseColor("#B8FFFFFF"));
+        lyricsTotTimeTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        lyricsTotTimeTv.setGravity(Gravity.END);
+        lyricsTotTimeTv.setText("0:00");
+        lyrBottomBar.addView(lyricsTotTimeTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        lyricsPanel.addView(lyrBottomBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        root.addView(lyricsPanel, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         splashOverlay = new FrameLayout(this);
         splashOverlay.setBackgroundColor(palettes[themeIdx].bg);
@@ -1936,6 +2063,13 @@ public class MainActivity extends Activity {
         boolean lyrOpen = (lyricsPanel != null && lyricsPanel.getVisibility() == View.VISIBLE);
         lyricsWrap.setBackground(pill(lyrOpen ? p.container : s2Fill, 99));
         lyricsIcon.setIcon(IconView.MIC, lyrOpen ? p.primary : p.muted);
+        if (lyricsPanel != null) {
+            int topTint = blendColor(Color.parseColor("#111018"), p.primary, 0.34f);
+            int botTint = blendColor(Color.parseColor("#0B0A0F"), p.primary, 0.12f);
+            GradientDrawable lyrBg = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, new int[]{topTint, botTint});
+            lyricsPanel.setBackground(lyrBg);
+        }
+        syncLyricsPlayButton();
         updateBanner.setBackground(pill(p.container, 99));
         updateBanner.setTextColor(p.primary);
         repeatWrap.setBackground(pill(repeat ? p.container : s2Fill, 99));
@@ -2132,6 +2266,14 @@ public class MainActivity extends Activity {
             if (b != null) return b;
         }
 
+        if (!blockedOnlineCoverIds.contains(String.valueOf(t.id))) {
+            File online = onlineCoverFile(t.id);
+            if (online.exists() && online.length() > 256) {
+                Bitmap b = decodeFileSampled(online.getAbsolutePath(), targetPx);
+                if (b != null) return b;
+            }
+        }
+
         File rustCached = rustCoverFile(t.id);
         if (rustCached.exists() && rustCached.length() > 32) {
             Bitmap b = decodeFileSampled(rustCached.getAbsolutePath(), targetPx);
@@ -2300,10 +2442,22 @@ public class MainActivity extends Activity {
         try {
             URL url = new URL(urlStr);
             conn = (HttpURLConnection) url.openConnection();
-            conn.setConnectTimeout(4500);
-            conn.setReadTimeout(4500);
-            conn.setRequestProperty("User-Agent", "Onda-Player/9.0 (Android)");
-            if (conn.getResponseCode() != 200) return null;
+            conn.setInstanceFollowRedirects(true);
+            conn.setConnectTimeout(6500);
+            conn.setReadTimeout(8000);
+            conn.setRequestProperty("User-Agent", "Onda-Player/9.0 (https://github.com/astoodalejandro79-dot/Onda-Player)");
+            conn.setRequestProperty("Accept", "application/json, image/*, */*");
+            int code = conn.getResponseCode();
+            if (code == 301 || code == 302 || code == 307 || code == 308) {
+                String loc = conn.getHeaderField("Location");
+                conn.disconnect();
+                conn = null;
+                if (loc != null && !loc.isEmpty()) {
+                    return httpGetBytes(loc, maxBytes);
+                }
+                return null;
+            }
+            if (code != 200) return null;
             try (InputStream is = conn.getInputStream(); ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
                 byte[] buf = new byte[8192];
                 int n;
@@ -2326,48 +2480,162 @@ public class MainActivity extends Activity {
         if (rawText == null) return "";
         String s = rawText.split("[|/]")[0];
         s = s.replaceAll("\\([^)]*\\)", " ").replaceAll("\\[[^]]*\\]", " ");
-        s = s.replaceAll("(?i)(official|audio|video|lyrics|hd|4k|ost|feat\\.?.*|ft\\.?.*)", " ");
-        s = s.replaceAll("[~_]+", " ");
+        s = s.replaceAll("(?i)\\.(mp3|m4a|flac|ogg|opus|wav|aac|wma|3gp|amr|webm|mkv|mp4)$", " ");
+        s = s.replaceAll("(?i)\\b(official|audio|video|lyrics|letra|hd|4k|ost|mv|visualizer|feat\\.?.*|ft\\.?.*)\\b", " ");
+        s = s.replaceAll("[^\\p{L}\\p{N}'\\-]+", " ");
         return s.replaceAll("\\s+", " ").trim();
     }
 
-    private String findOnlineArtworkUrl(String queryStr) {
-        try {
-            String api = "https://itunes.apple.com/search?media=music&entity=song&limit=5&term="
-                + URLEncoder.encode(queryStr, "UTF-8");
-            byte[] jsonBytes = httpGetBytes(api, 512 * 1024);
-            if (jsonBytes != null) {
-                JSONObject obj = new JSONObject(new String(jsonBytes, StandardCharsets.UTF_8));
-                JSONArray results = obj.optJSONArray("results");
-                if (results != null) {
-                    for (int i = 0; i < results.length(); i++) {
-                        String art100 = results.getJSONObject(i).optString("artworkUrl100", "");
-                        if (!art100.isEmpty()) {
-                            return art100.replace("100x100bb", "1200x1200bb").replace("100x100", "1200x1200");
+    private String normalizeMatchText(String raw) {
+        if (raw == null) return "";
+        String n = Normalizer.normalize(raw, Normalizer.Form.NFD).replaceAll("\\p{M}", "");
+        n = n.toLowerCase(Locale.US).replaceAll("[^\\p{L}\\p{N}]+", " ").trim();
+        return n.replaceAll("\\s+", " ");
+    }
+
+    private String toLetrasSlug(String raw) {
+        String norm = normalizeMatchText(raw);
+        return norm.replace(' ', '-').replaceAll("^-+|-+$", "");
+    }
+
+    private List<String> meaningfulTokens(String raw) {
+        List<String> out = new ArrayList<>();
+        String norm = normalizeMatchText(raw);
+        if (norm.isEmpty()) return out;
+        String[] parts = norm.split(" ");
+        for (String w : parts) {
+            if (w.isEmpty()) continue;
+            if (w.length() == 1 && Character.isLetterOrDigit(w.charAt(0)) && w.charAt(0) < 128) {
+                continue;
+            }
+            if ("the".equals(w) || "el".equals(w) || "la".equals(w) || "los".equals(w)
+                || "las".equals(w) || "de".equals(w) || "del".equals(w) || "of".equals(w)
+                || "and".equals(w) || "en".equals(w) || "to".equals(w) || "in".equals(w)
+                || "feat".equals(w) || "ft".equals(w) || "version".equals(w) || "mix".equals(w)
+                || "remix".equals(w) || "live".equals(w) || "edit".equals(w) || "remaster".equals(w)
+                || "remastered".equals(w)) {
+                continue;
+            }
+            if (!out.contains(w)) out.add(w);
+        }
+        return out;
+    }
+
+    private String[] resolveSearchPair(Track t) {
+        String rawTitle = t.title == null ? "" : t.title.trim();
+        String rawArtist = t.artist == null ? "" : t.artist.trim();
+        String lowArtist = rawArtist.toLowerCase(Locale.US);
+        boolean artistUnknown = rawArtist.isEmpty()
+            || lowArtist.contains("desconocido")
+            || lowArtist.contains("unknown")
+            || "<unknown>".equals(lowArtist);
+        if (artistUnknown) {
+            String[] split = rawTitle.split("\\s+[-–—]\\s+", 2);
+            if (split.length == 2 && !split[0].trim().isEmpty() && !split[1].trim().isEmpty()) {
+                rawArtist = split[0].trim();
+                rawTitle = split[1].trim();
+                artistUnknown = false;
+            }
+        }
+        String qt = cleanSearchTerm(rawTitle);
+        String qa = artistUnknown ? "" : cleanSearchTerm(rawArtist);
+        return new String[]{qt, qa};
+    }
+
+    private boolean matchesCandidate(String queryTitle, String queryArtist, String candTitle, String candArtist) {
+        String nqt = normalizeMatchText(queryTitle);
+        String nct = normalizeMatchText(candTitle);
+        if (nqt.isEmpty() || nct.isEmpty()) return false;
+        boolean titleOk = nqt.equals(nct);
+        if (!titleOk) {
+            List<String> qTok = meaningfulTokens(queryTitle);
+            List<String> cTok = meaningfulTokens(candTitle);
+            if (qTok.isEmpty() || cTok.isEmpty()) return false;
+            int overlap = 0;
+            for (String w : qTok) {
+                if (cTok.contains(w)) overlap++;
+            }
+            double qRatio = (double) overlap / (double) qTok.size();
+            double cRatio = (double) overlap / (double) cTok.size();
+            titleOk = (overlap >= 1 && qRatio >= 0.65d && cRatio >= 0.50d);
+        }
+        if (!titleOk) return false;
+        if (queryArtist != null && !queryArtist.isEmpty()) {
+            String nqa = normalizeMatchText(queryArtist);
+            String nca = normalizeMatchText(candArtist);
+            if (nqa.isEmpty() || nca.isEmpty()) return false;
+            if (nca.contains(nqa) || nqa.contains(nca)) return true;
+            List<String> qaTok = meaningfulTokens(queryArtist);
+            List<String> caTok = meaningfulTokens(candArtist);
+            if (qaTok.isEmpty() || caTok.isEmpty()) return false;
+            int aOverlap = 0;
+            for (String w : qaTok) {
+                if (caTok.contains(w)) aOverlap++;
+            }
+            return aOverlap >= 1;
+        }
+        return true;
+    }
+
+    private String findOnlineArtworkUrl(String qTitle, String qArtist) {
+        if (qTitle == null || qTitle.isEmpty()) return null;
+        String[] queries = (qArtist != null && !qArtist.isEmpty())
+            ? new String[]{(qTitle + " " + qArtist).trim(), qTitle}
+            : new String[]{qTitle};
+        for (String queryStr : queries) {
+            try {
+                String api = "https://itunes.apple.com/search?media=music&entity=song&limit=5&term="
+                    + URLEncoder.encode(queryStr, "UTF-8");
+                byte[] jsonBytes = httpGetBytes(api, 512 * 1024);
+                if (jsonBytes != null) {
+                    JSONObject obj = new JSONObject(new String(jsonBytes, StandardCharsets.UTF_8));
+                    JSONArray results = obj.optJSONArray("results");
+                    if (results != null) {
+                        for (int i = 0; i < results.length(); i++) {
+                            String art100 = results.getJSONObject(i).optString("artworkUrl100", "");
+                            if (!art100.isEmpty() && !"null".equals(art100)) {
+                                return art100.replace("100x100bb", "1200x1200bb").replace("100x100", "1200x1200");
+                            }
                         }
                     }
                 }
-            }
-        } catch (Exception ignored) {}
-        try {
-            String dz = "https://api.deezer.com/search?limit=3&q=" + URLEncoder.encode(queryStr, "UTF-8");
-            byte[] dzBytes = httpGetBytes(dz, 512 * 1024);
-            if (dzBytes != null) {
-                JSONObject obj = new JSONObject(new String(dzBytes, StandardCharsets.UTF_8));
-                JSONArray data = obj.optJSONArray("data");
-                if (data != null) {
-                    for (int i = 0; i < data.length(); i++) {
-                        JSONObject alb = data.getJSONObject(i).optJSONObject("album");
-                        if (alb != null) {
-                            String xl = alb.optString("cover_xl", "");
-                            if (xl.isEmpty()) xl = alb.optString("cover_big", "");
-                            if (!xl.isEmpty() && !"null".equals(xl)) return xl;
+            } catch (Exception ignored) {}
+            try {
+                String dz = "https://api.deezer.com/search?limit=5&q=" + URLEncoder.encode(queryStr, "UTF-8");
+                byte[] dzBytes = httpGetBytes(dz, 512 * 1024);
+                if (dzBytes != null) {
+                    JSONObject obj = new JSONObject(new String(dzBytes, StandardCharsets.UTF_8));
+                    JSONArray data = obj.optJSONArray("data");
+                    if (data != null) {
+                        for (int i = 0; i < data.length(); i++) {
+                            JSONObject alb = data.getJSONObject(i).optJSONObject("album");
+                            if (alb != null) {
+                                String xl = alb.optString("cover_xl", "");
+                                if (xl.isEmpty() || "null".equals(xl)) xl = alb.optString("cover_big", "");
+                                if (!xl.isEmpty() && !"null".equals(xl)) return xl;
+                            }
                         }
                     }
                 }
-            }
-        } catch (Exception ignored) {}
+            } catch (Exception ignored) {}
+        }
         return null;
+    }
+
+    private String idleOnlineBtnLabel() {
+        if (currentTrack != null && onlineCoverFile(currentTrack.id).exists()
+            && !blockedOnlineCoverIds.contains(String.valueOf(currentTrack.id))) {
+            return "Quitar HD";
+        }
+        return "HD online";
+    }
+
+    private void updateOnlineArtBtnLabel() {
+        ui.post(() -> {
+            if (onlineArtBtn != null) {
+                onlineArtBtn.setText(idleOnlineBtnLabel());
+            }
+        });
     }
 
     private void flashOnlineBtn(final String msg) {
@@ -2375,38 +2643,56 @@ public class MainActivity extends Activity {
             if (onlineArtBtn != null) {
                 onlineArtBtn.setText(msg);
                 ui.postDelayed(() -> {
-                    if (onlineArtBtn != null) onlineArtBtn.setText("HD online");
-                }, 1600);
+                    if (onlineArtBtn != null) onlineArtBtn.setText(idleOnlineBtnLabel());
+                }, 1500);
             }
         });
     }
 
-    private void fetchOnlineCoverForTrack(final Track t, final boolean force) {
-        if (t == null) return;
-        if (!force && !autoOnlineMeta) return;
-        if (!force && customCoverFile(t.id).exists()) return;
-        if (force) {
-            ui.post(() -> { if (onlineArtBtn != null) onlineArtBtn.setText("Buscando..."); });
+    private void persistBlockedOnlineCovers() {
+        if (prefs != null) {
+            prefs.edit().putStringSet("blocked_online_covers", new HashSet<>(blockedOnlineCoverIds)).apply();
         }
+    }
+
+    private void toggleOnlineCoverForTrack(final Track t) {
+        if (t == null) return;
+        File online = onlineCoverFile(t.id);
+        String key = String.valueOf(t.id);
+        if (online.exists() && !blockedOnlineCoverIds.contains(key)) {
+            online.delete();
+            blockedOnlineCoverIds.add(key);
+            persistBlockedOnlineCovers();
+            fullArtCache.remove(t.id);
+            thumbCache.remove(t.id);
+            noArtIds.remove(t.id);
+            bindArt(t, bigArt, bigArtLetter, true);
+            bindMiniDisc(t);
+            pushMediaNotification();
+            adapter.notifyDataSetChanged();
+            flashOnlineBtn("HD quitada");
+        } else {
+            blockedOnlineCoverIds.remove(key);
+            persistBlockedOnlineCovers();
+            fetchOnlineCoverForTrack(t, true);
+        }
+    }
+
+    private void fetchOnlineCoverForTrack(final Track t, final boolean force) {
+        if (t == null || !force) return;
+        String key = String.valueOf(t.id);
+        ui.post(() -> { if (onlineArtBtn != null) onlineArtBtn.setText("Buscando..."); });
         netPool.execute(() -> {
             boolean saved = false;
             try {
-                String qTitle = cleanSearchTerm(t.title);
-                String qArtist = (t.artist == null || t.artist.toLowerCase(Locale.US).contains("desconocido") || t.artist.toLowerCase(Locale.US).contains("unknown"))
-                    ? ""
-                    : cleanSearchTerm(t.artist);
-                String artHd = findOnlineArtworkUrl((qTitle + " " + qArtist).trim());
-                if (artHd == null && !qTitle.isEmpty()) {
-                    artHd = findOnlineArtworkUrl(qTitle);
-                }
+                String[] pair = resolveSearchPair(t);
+                String qTitle = pair[0];
+                String qArtist = pair[1];
+                String artHd = findOnlineArtworkUrl(qTitle, qArtist);
                 if (artHd != null) {
                     byte[] imgBytes = httpGetBytes(artHd, 8 * 1024 * 1024);
                     if (imgBytes != null && imgBytes.length > 256) {
-                        if (force) {
-                            File c = customCoverFile(t.id);
-                            if (c.exists()) c.delete();
-                        }
-                        File out = rustCoverFile(t.id);
+                        File out = onlineCoverFile(t.id);
                         try (FileOutputStream fos = new FileOutputStream(out)) {
                             fos.write(imgBytes);
                         }
@@ -2414,6 +2700,8 @@ public class MainActivity extends Activity {
                         Bitmap sm = decodeFileSampled(out.getAbsolutePath(), 192);
                         if (hd != null) {
                             saved = true;
+                            blockedOnlineCoverIds.remove(key);
+                            persistBlockedOnlineCovers();
                             noArtIds.remove(t.id);
                             fullArtCache.put(t.id, hd);
                             if (sm != null) thumbCache.put(t.id, sm);
@@ -2425,13 +2713,13 @@ public class MainActivity extends Activity {
                                 }
                                 adapter.notifyDataSetChanged();
                             });
+                        } else {
+                            out.delete();
                         }
                     }
                 }
             } catch (Exception ignored) {}
-            if (force) {
-                flashOnlineBtn(saved ? "HD lista" : "Sin portada");
-            }
+            flashOnlineBtn(saved ? "HD lista" : "Sin coincidencia");
         });
     }
 
@@ -2473,68 +2761,460 @@ public class MainActivity extends Activity {
         });
     }
 
-    private String formatLyricsText(JSONObject item) {
-        String plain = item.optString("plainLyrics", "").trim();
-        if (!plain.isEmpty() && !"null".equals(plain)) return plain;
-        String synced = item.optString("syncedLyrics", "").trim();
-        if (!synced.isEmpty() && !"null".equals(synced)) {
-            return synced.replaceAll("\\[\\d{1,2}:\\d{2}(?:\\.\\d{1,3})?\\]\\s*", "").trim();
-        }
-        return "";
-    }
-
-    private void loadLyricsForTrack(final Track t) {
-        if (t == null) return;
-        File cached = lyricsFile(t.id);
-        if (cached.exists() && cached.length() > 2) {
-            try (InputStream is = new java.io.FileInputStream(cached); ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
-                byte[] buf = new byte[4096];
-                int n;
-                while ((n = is.read(buf)) != -1) bos.write(buf, 0, n);
-                String text = new String(bos.toByteArray(), StandardCharsets.UTF_8);
-                ui.post(() -> {
-                    if (currentTrack != null && currentTrack.id == t.id) {
-                        lyricsBodyTv.setText(text);
-                    }
-                });
-                return;
+    private String decodeHtmlEntities(String s) {
+        if (s == null || s.isEmpty()) return "";
+        String out = s.replace("&amp;", "&")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&#x27;", "'")
+            .replace("&apos;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&nbsp;", " ");
+        StringBuffer sb = new StringBuffer();
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("&#(x?[0-9a-fA-F]+);").matcher(out);
+        while (m.find()) {
+            try {
+                String code = m.group(1);
+                int cp = code.startsWith("x") || code.startsWith("X")
+                    ? Integer.parseInt(code.substring(1), 16)
+                    : Integer.parseInt(code, 10);
+                m.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement(new String(Character.toChars(cp))));
             } catch (Exception ignored) {}
         }
-        if (!autoOnlineMeta) {
-            ui.post(() -> lyricsBodyTv.setText("Activa «Carátulas HD y letras online» en Ajustes para buscar letras."));
-            return;
+        m.appendTail(sb);
+        return sb.toString();
+    }
+
+    private String parseLetrasComHtml(String html) {
+        if (html == null || html.isEmpty()) return "";
+        String[] markers = new String[]{"lyric-original", "cnt-letra"};
+        int divStart = -1;
+        for (String mk : markers) {
+            int pos = html.indexOf(mk);
+            if (pos >= 0) {
+                divStart = html.indexOf('>', pos);
+                if (divStart >= 0) {
+                    divStart++;
+                    break;
+                }
+            }
         }
-        ui.post(() -> lyricsBodyTv.setText("Buscando letra..."));
-        netPool.execute(() -> {
-            String found = "";
+        if (divStart < 0) return "";
+        int depth = 1;
+        int cursor = divStart;
+        int len = html.length();
+        String lower = html.toLowerCase(Locale.US);
+        int divEnd = -1;
+        while (cursor < len && depth > 0) {
+            int nextOpen = lower.indexOf("<div", cursor);
+            int nextClose = lower.indexOf("</div>", cursor);
+            if (nextClose < 0) break;
+            if (nextOpen >= 0 && nextOpen < nextClose) {
+                depth++;
+                cursor = nextOpen + 4;
+            } else {
+                depth--;
+                if (depth == 0) {
+                    divEnd = nextClose;
+                    break;
+                }
+                cursor = nextClose + 6;
+            }
+        }
+        if (divEnd <= divStart) return "";
+        String inner = html.substring(divStart, divEnd);
+        inner = inner.replaceAll("(?is)<script[^>]*>.*?</script>", "");
+        inner = inner.replaceAll("(?is)<style[^>]*>.*?</style>", "");
+        inner = inner.replaceAll("(?i)<br\\s*/?>", "\n");
+        inner = inner.replaceAll("(?i)</p>", "\n\n");
+        inner = inner.replaceAll("<[^>]+>", "");
+        inner = decodeHtmlEntities(inner);
+        inner = inner.replace("\r\n", "\n").replace("\r", "\n");
+        inner = inner.replaceAll("[ \t]+\n", "\n").replaceAll("\n{3,}", "\n\n").trim();
+        return inner.length() >= 20 ? inner : "";
+    }
+
+    private String fetchFromLetrasCom(String qt, String qa) {
+        if (qt == null || qt.isEmpty()) return "";
+        String[] queries = (qa != null && !qa.isEmpty())
+            ? new String[]{(qt + " " + qa).trim(), qt}
+            : new String[]{qt};
+        for (String searchQ : queries) {
             try {
-                String qt = cleanSearchTerm(t.title);
-                String qa = "Desconocido".equalsIgnoreCase(t.artist) ? "" : cleanSearchTerm(t.artist);
-                String searchUrl = "https://lrclib.net/api/search?q="
-                    + URLEncoder.encode((qt + " " + qa).trim(), "UTF-8");
-                byte[] rawResp = httpGetBytes(searchUrl, 512 * 1024);
-                if (rawResp != null) {
-                    JSONArray arr = new JSONArray(new String(rawResp, StandardCharsets.UTF_8));
-                    for (int i = 0; i < arr.length(); i++) {
-                        String candidate = formatLyricsText(arr.getJSONObject(i));
-                        if (!candidate.isEmpty()) {
-                            found = candidate;
-                            break;
+                String solrUrl = "https://solr.sscdn.co/letras/m1/?q="
+                    + URLEncoder.encode(searchQ, "UTF-8") + "&wt=json";
+                byte[] solrBytes = httpGetBytes(solrUrl, 512 * 1024);
+                if (solrBytes != null) {
+                    String raw = new String(solrBytes, StandardCharsets.UTF_8);
+                    int jStart = raw.indexOf('{');
+                    int jEnd = raw.lastIndexOf('}');
+                    if (jStart >= 0 && jEnd > jStart) {
+                        JSONObject root = new JSONObject(raw.substring(jStart, jEnd + 1));
+                        JSONObject resp = root.optJSONObject("response");
+                        JSONArray docs = resp != null ? resp.optJSONArray("docs") : null;
+                        if (docs != null) {
+                            int limit = Math.min(docs.length(), 4);
+                            for (int i = 0; i < limit; i++) {
+                                JSONObject d = docs.getJSONObject(i);
+                                String dns = d.optString("dns", "").trim();
+                                String slug = d.optString("url", "").trim();
+                                if (dns.isEmpty() || slug.isEmpty() || "null".equals(dns) || "null".equals(slug)) {
+                                    continue;
+                                }
+                                String pageUrl = "https://www.letras.com/" + dns + "/" + slug + "/";
+                                byte[] pageBytes = httpGetBytes(pageUrl, 1024 * 1024);
+                                if (pageBytes != null) {
+                                    String parsed = parseLetrasComHtml(new String(pageBytes, StandardCharsets.UTF_8));
+                                    if (!parsed.isEmpty()) return parsed;
+                                }
+                            }
                         }
                     }
                 }
             } catch (Exception ignored) {}
-            final String resultText = found;
-            if (!resultText.isEmpty()) {
+        }
+        if (qa != null && !qa.isEmpty()) {
+            try {
+                String aSlug = toLetrasSlug(qa);
+                String tSlug = toLetrasSlug(qt);
+                if (!aSlug.isEmpty() && !tSlug.isEmpty()) {
+                    String directUrl = "https://www.letras.com/" + aSlug + "/" + tSlug + "/";
+                    byte[] pageBytes = httpGetBytes(directUrl, 1024 * 1024);
+                    if (pageBytes != null) {
+                        String parsed = parseLetrasComHtml(new String(pageBytes, StandardCharsets.UTF_8));
+                        if (!parsed.isEmpty()) return parsed;
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+        return "";
+    }
+
+    private String formatLyricsText(JSONObject item) {
+        if (item == null) return "";
+        if (!item.isNull("plainLyrics")) {
+            String plain = item.optString("plainLyrics", "").trim();
+            if (!plain.isEmpty() && !"null".equals(plain)) return plain;
+        }
+        if (!item.isNull("syncedLyrics")) {
+            String synced = item.optString("syncedLyrics", "").trim();
+            if (!synced.isEmpty() && !"null".equals(synced)) {
+                return synced.replaceAll("\\[\\d{1,2}:\\d{2}(?:\\.\\d{1,3})?\\]\\s*", "").trim();
+            }
+        }
+        if (!item.isNull("lyrics")) {
+            String ovh = item.optString("lyrics", "").trim();
+            if (!ovh.isEmpty() && !"null".equals(ovh)) {
+                return ovh.replace("\r\n", "\n").replace("\r", "\n").trim();
+            }
+        }
+        return "";
+    }
+
+    private int blendColor(int base, int tint, float ratio) {
+        int r = Math.round(Color.red(base) * (1f - ratio) + Color.red(tint) * ratio);
+        int g = Math.round(Color.green(base) * (1f - ratio) + Color.green(tint) * ratio);
+        int b = Math.round(Color.blue(base) * (1f - ratio) + Color.blue(tint) * ratio);
+        return Color.rgb(Math.max(0, Math.min(255, r)), Math.max(0, Math.min(255, g)), Math.max(0, Math.min(255, b)));
+    }
+
+    private void syncLyricsPlayButton() {
+        if (lyricsPlayIcon != null) {
+            lyricsPlayIcon.setIcon(isPlaying ? IconView.PAUSE : IconView.PLAY, Color.parseColor("#141218"));
+        }
+    }
+
+    private List<LyricLine> parseLrcLines(String rawLrc) {
+        List<LyricLine> out = new ArrayList<>();
+        if (rawLrc == null || rawLrc.isEmpty()) return out;
+        java.util.regex.Pattern pat = java.util.regex.Pattern.compile("\\[(\\d{1,2}):(\\d{2})(?:\\.(\\d{1,3}))?\\]");
+        String[] rows = rawLrc.replace("\r\n", "\n").replace("\r", "\n").split("\n");
+        for (String row : rows) {
+            java.util.regex.Matcher m = pat.matcher(row);
+            List<Integer> stamps = new ArrayList<>();
+            int lastEnd = 0;
+            while (m.find()) {
+                int mins = Integer.parseInt(m.group(1));
+                int secs = Integer.parseInt(m.group(2));
+                String frac = m.group(3);
+                int ms = 0;
+                if (frac != null && !frac.isEmpty()) {
+                    if (frac.length() == 1) ms = Integer.parseInt(frac) * 100;
+                    else if (frac.length() == 2) ms = Integer.parseInt(frac) * 10;
+                    else ms = Integer.parseInt(frac.substring(0, 3));
+                }
+                stamps.add(mins * 60000 + secs * 1000 + ms);
+                lastEnd = m.end();
+            }
+            String lyricText = row.substring(lastEnd).trim();
+            if (!stamps.isEmpty() && !lyricText.isEmpty()) {
+                for (int st : stamps) {
+                    out.add(new LyricLine(st, lyricText));
+                }
+            }
+        }
+        java.util.Collections.sort(out, (a, b) -> Integer.compare(a.timeMs, b.timeMs));
+        return out;
+    }
+
+    private void renderLyricsStatus(String message) {
+        activeLyricLines.clear();
+        lyricsSynced = false;
+        lastActiveLyricIdx = -1;
+        if (lyricsModeBadge != null) lyricsModeBadge.setText("Letra");
+        if (lyricsLinesBox != null) {
+            lyricsLinesBox.removeAllViews();
+            lyricsBodyTv.setText(message);
+            lyricsBodyTv.setTextColor(Color.parseColor("#CCFFFFFF"));
+            lyricsBodyTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f);
+            lyricsLinesBox.addView(lyricsBodyTv);
+        }
+    }
+
+    private void renderLyricsPayload(String payload) {
+        if (lyricsLinesBox == null) return;
+        activeLyricLines.clear();
+        lastActiveLyricIdx = -1;
+        lyricsLinesBox.removeAllViews();
+
+        if (payload == null || payload.trim().isEmpty()) {
+            renderLyricsStatus("No se encontró letra para esta canción.");
+            return;
+        }
+
+        if (payload.startsWith("@LRC\n")) {
+            String rawLrc = payload.substring(5);
+            List<LyricLine> parsed = parseLrcLines(rawLrc);
+            if (!parsed.isEmpty()) {
+                lyricsSynced = true;
+                if (lyricsModeBadge != null) lyricsModeBadge.setText("Sincronizada");
+                for (int i = 0; i < parsed.size(); i++) {
+                    final LyricLine line = parsed.get(i);
+                    TextView tv = new TextView(this);
+                    tv.setText(line.text);
+                    tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 21f);
+                    tv.setTypeface(Typeface.DEFAULT_BOLD);
+                    tv.setTextColor(Color.parseColor("#99FFFFFF"));
+                    tv.setLineSpacing(dp(3), 1.08f);
+                    tv.setPadding(dp(10), dp(10), dp(10), dp(10));
+                    tv.setPivotX(0f);
+                    tv.setOnClickListener(v -> {
+                        if (mp != null) {
+                            try {
+                                mp.seekTo(line.timeMs);
+                                lastUserLyricTouchMs = 0L;
+                                updateSyncedLyricsProgress(line.timeMs, Math.max(1, mp.getDuration()));
+                            } catch (Exception ignored) {}
+                        }
+                    });
+                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    lp.setMargins(0, dp(3), 0, dp(3));
+                    lyricsLinesBox.addView(tv, lp);
+                    line.view = tv;
+                    activeLyricLines.add(line);
+                }
+                if (lyricsScroll != null) lyricsScroll.scrollTo(0, 0);
+                if (mp != null) {
+                    try {
+                        updateSyncedLyricsProgress(mp.getCurrentPosition(), Math.max(1, mp.getDuration()));
+                    } catch (Exception ignored) {}
+                }
+                return;
+            }
+        }
+
+        lyricsSynced = false;
+        if (lyricsModeBadge != null) lyricsModeBadge.setText("Letras.com");
+        String[] rows = payload.replace("\r\n", "\n").replace("\r", "\n").split("\n");
+        for (String row : rows) {
+            String trimmed = row.trim();
+            if (trimmed.isEmpty()) {
+                View gap = new View(this);
+                lyricsLinesBox.addView(gap, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(16)));
+                continue;
+            }
+            TextView tv = new TextView(this);
+            tv.setText(trimmed);
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20.5f);
+            tv.setTypeface(Typeface.DEFAULT_BOLD);
+            tv.setTextColor(Color.parseColor("#EBFFFFFF"));
+            tv.setLineSpacing(dp(4), 1.10f);
+            tv.setPadding(dp(6), dp(5), dp(6), dp(5));
+            lyricsLinesBox.addView(tv, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+        if (lyricsScroll != null) lyricsScroll.scrollTo(0, 0);
+    }
+
+    private void updateSyncedLyricsProgress(int posMs, int durMs) {
+        if (lyricsPanel == null || lyricsPanel.getVisibility() != View.VISIBLE) return;
+        syncLyricsPlayButton();
+        if (lyricsCurTimeTv != null) lyricsCurTimeTv.setText(fmt(posMs));
+        if (lyricsTotTimeTv != null) lyricsTotTimeTv.setText(fmt(durMs));
+        if (lyricsProgFill != null && lyricsProgFill.getParent() instanceof View) {
+            int fullW = ((View) lyricsProgFill.getParent()).getWidth();
+            if (fullW > 0) {
+                ViewGroup.LayoutParams lp = lyricsProgFill.getLayoutParams();
+                int targetW = Math.max(0, Math.min(fullW, Math.round((fullW * (float) posMs) / Math.max(1f, (float) durMs))));
+                if (lp.width != targetW) {
+                    lp.width = targetW;
+                    lyricsProgFill.setLayoutParams(lp);
+                }
+            }
+        }
+        if (!lyricsSynced || activeLyricLines.isEmpty()) return;
+        int activeIdx = 0;
+        for (int i = 0; i < activeLyricLines.size(); i++) {
+            if (posMs + 160 >= activeLyricLines.get(i).timeMs) {
+                activeIdx = i;
+            } else {
+                break;
+            }
+        }
+        if (activeIdx == lastActiveLyricIdx) return;
+        lastActiveLyricIdx = activeIdx;
+        for (int i = 0; i < activeLyricLines.size(); i++) {
+            TextView tv = activeLyricLines.get(i).view;
+            if (tv == null) continue;
+            if (i == activeIdx) {
+                tv.setTextColor(Color.WHITE);
+                tv.setBackground(pill(Color.parseColor("#1FFFFFFF"), 12));
+                tv.animate().scaleX(1.03f).scaleY(1.03f).alpha(1f).setDuration(200).start();
+            } else if (i < activeIdx) {
+                tv.setTextColor(Color.parseColor("#5CFFFFFF"));
+                tv.setBackground(null);
+                tv.animate().scaleX(1f).scaleY(1f).alpha(0.68f).setDuration(200).start();
+            } else {
+                tv.setTextColor(Color.parseColor("#A8FFFFFF"));
+                tv.setBackground(null);
+                tv.animate().scaleX(1f).scaleY(1f).alpha(0.88f).setDuration(200).start();
+            }
+        }
+        if (lyricsScroll != null && (System.currentTimeMillis() - lastUserLyricTouchMs) > 3800L) {
+            TextView activeTv = activeLyricLines.get(activeIdx).view;
+            if (activeTv != null) {
+                int targetY = Math.max(0, activeTv.getTop() - (lyricsScroll.getHeight() / 3));
+                lyricsScroll.smoothScrollTo(0, targetY);
+            }
+        }
+    }
+
+    private void loadLyricsForTrack(final Track t) {
+        if (t == null) return;
+        if (lyricsTitleTv != null) lyricsTitleTv.setText(t.title);
+        if (lyricsArtistTv != null) lyricsArtistTv.setText(t.artist);
+        syncLyricsPlayButton();
+        File cached = lyricsFile(t.id);
+        if (cached.exists() && cached.length() > 4) {
+            try (InputStream is = new java.io.FileInputStream(cached); ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
+                byte[] buf = new byte[4096];
+                int n;
+                while ((n = is.read(buf)) != -1) bos.write(buf, 0, n);
+                String text = new String(bos.toByteArray(), StandardCharsets.UTF_8).trim();
+                if (!text.isEmpty() && !"null".equals(text)) {
+                    ui.post(() -> {
+                        if (currentTrack != null && currentTrack.id == t.id) {
+                            renderLyricsPayload(text);
+                        }
+                    });
+                    return;
+                }
+            } catch (Exception ignored) {}
+        }
+        ui.post(() -> renderLyricsStatus("Buscando letra sincronizada..."));
+        netPool.execute(() -> {
+            String[] pair = resolveSearchPair(t);
+            String qt = pair[0];
+            String qa = pair[1];
+            String payload = "";
+
+            // 1. Try synced LRC lyrics first from LRCLIB so real-time line highlight works
+            if (!qt.isEmpty()) {
+                String[] lrcQueries = !qa.isEmpty()
+                    ? new String[]{(qt + " " + qa).trim(), qt}
+                    : new String[]{qt};
+                for (String lq : lrcQueries) {
+                    if (!payload.isEmpty()) break;
+                    try {
+                        String searchUrl = "https://lrclib.net/api/search?q=" + URLEncoder.encode(lq, "UTF-8");
+                        byte[] rawResp = httpGetBytes(searchUrl, 512 * 1024);
+                        if (rawResp != null) {
+                            JSONArray arr = new JSONArray(new String(rawResp, StandardCharsets.UTF_8));
+                            for (int i = 0; i < arr.length(); i++) {
+                                JSONObject item = arr.getJSONObject(i);
+                                if (!item.isNull("syncedLyrics")) {
+                                    String synced = item.optString("syncedLyrics", "").trim();
+                                    if (!synced.isEmpty() && !"null".equals(synced) && synced.contains("[")) {
+                                        payload = "@LRC\n" + synced;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    } catch (Exception ignored) {}
+                }
+            }
+
+            // 2. Fallback to Letras.com (https://www.letras.com/)
+            if (payload.isEmpty()) {
+                String letrasText = fetchFromLetrasCom(qt, qa);
+                if (!letrasText.isEmpty()) {
+                    payload = letrasText;
+                }
+            }
+
+            // 3. Fallback to LRCLIB plain lyrics & Lyrics.ovh
+            if (payload.isEmpty() && !qt.isEmpty()) {
+                String[] lrcQueries = !qa.isEmpty()
+                    ? new String[]{(qt + " " + qa).trim(), qt}
+                    : new String[]{qt};
+                for (String lq : lrcQueries) {
+                    if (!payload.isEmpty()) break;
+                    try {
+                        String searchUrl = "https://lrclib.net/api/search?q=" + URLEncoder.encode(lq, "UTF-8");
+                        byte[] rawResp = httpGetBytes(searchUrl, 512 * 1024);
+                        if (rawResp != null) {
+                            JSONArray arr = new JSONArray(new String(rawResp, StandardCharsets.UTF_8));
+                            for (int i = 0; i < arr.length(); i++) {
+                                String cand = formatLyricsText(arr.getJSONObject(i));
+                                if (!cand.isEmpty()) {
+                                    payload = cand;
+                                    break;
+                                }
+                            }
+                        }
+                    } catch (Exception ignored) {}
+                }
+            }
+            if (payload.isEmpty() && !qt.isEmpty() && !qa.isEmpty()) {
+                try {
+                    String ovhUrl = "https://api.lyrics.ovh/v1/"
+                        + URLEncoder.encode(qa, "UTF-8").replace("+", "%20")
+                        + "/" + URLEncoder.encode(qt, "UTF-8").replace("+", "%20");
+                    byte[] ovhResp = httpGetBytes(ovhUrl, 512 * 1024);
+                    if (ovhResp != null) {
+                        JSONObject obj = new JSONObject(new String(ovhResp, StandardCharsets.UTF_8));
+                        String cand = formatLyricsText(obj);
+                        if (!cand.isEmpty()) payload = cand;
+                    }
+                } catch (Exception ignored) {}
+            }
+
+            final String finalPayload = payload;
+            if (!finalPayload.isEmpty()) {
                 try (FileOutputStream fos = new FileOutputStream(cached)) {
-                    fos.write(resultText.getBytes(StandardCharsets.UTF_8));
+                    fos.write(finalPayload.getBytes(StandardCharsets.UTF_8));
                 } catch (Exception ignored) {}
             }
             ui.post(() -> {
                 if (currentTrack != null && currentTrack.id == t.id) {
-                    lyricsBodyTv.setText(resultText.isEmpty()
-                        ? "No se encontró letra en línea para esta canción."
-                        : resultText);
+                    if (finalPayload.isEmpty()) {
+                        renderLyricsStatus("No se encontró letra para «" + qt + "».");
+                    } else {
+                        renderLyricsPayload(finalPayload);
+                    }
                 }
             });
         });
@@ -2543,19 +3223,43 @@ public class MainActivity extends Activity {
     private void toggleLyricsPanel() {
         if (lyricsPanel.getVisibility() == View.VISIBLE) {
             lyricsPanel.animate().cancel();
-            lyricsPanel.animate().alpha(0f).setDuration(180).withEndAction(() -> {
-                lyricsPanel.setVisibility(View.GONE);
-                applyPalette();
-            }).start();
+            lyricsPanel.animate()
+                .translationY(dp(44))
+                .alpha(0f)
+                .setDuration(200)
+                .withEndAction(() -> {
+                    lyricsPanel.setVisibility(View.GONE);
+                    lyricsPanel.setTranslationY(0f);
+                    lyricsPanel.setAlpha(1f);
+                    applyPalette();
+                }).start();
         } else {
+            lastUserLyricTouchMs = 0L;
+            lyricsPanel.animate().cancel();
             lyricsPanel.setVisibility(View.VISIBLE);
+            lyricsPanel.setTranslationY(dp(44));
             lyricsPanel.setAlpha(0f);
-            lyricsPanel.animate().alpha(1f).setDuration(200).start();
+            lyricsPanel.animate()
+                .translationY(0f)
+                .alpha(1f)
+                .setDuration(240)
+                .setInterpolator(new DecelerateInterpolator())
+                .start();
             applyPalette();
             if (currentTrack != null) {
                 loadLyricsForTrack(currentTrack);
             }
         }
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    public void onBackPressed() {
+        if (lyricsPanel != null && lyricsPanel.getVisibility() == View.VISIBLE) {
+            toggleLyricsPanel();
+            return;
+        }
+        super.onBackPressed();
     }
 
     private void pushMediaNotification() {
@@ -2619,12 +3323,7 @@ public class MainActivity extends Activity {
         miniArtist.setText(t.artist);
         bindArt(t, bigArt, bigArtLetter, true);
         bindMiniDisc(t);
-        if (autoOnlineMeta) {
-            Bitmap curFull = fullArtCache.get(t.id);
-            if (curFull == null || Math.max(curFull.getWidth(), curFull.getHeight()) < 450) {
-                fetchOnlineCoverForTrack(t, false);
-            }
-        }
+        updateOnlineArtBtnLabel();
         if (lyricsPanel.getVisibility() == View.VISIBLE) {
             lyricsPanel.animate().cancel();
             lyricsPanel.setVisibility(View.GONE);

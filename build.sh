@@ -11,6 +11,11 @@ case "$(uname -m)" in
     *) ABI="arm64-v8a" ;;
 esac
 
+VER=$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' AndroidManifest.xml | head -n 1)
+[ -z "$VER" ] && VER="9.0"
+BUILD_DATE=$(date +%Y-%m-%d)
+OUT_APK="$HOME/storage/downloads/onda-v${VER}-${BUILD_DATE}.apk"
+
 mkdir -p "lib/$ABI"
 rustc --edition 2021 --crate-type=cdylib \
     -C opt-level=z -C lto=yes -C codegen-units=1 -C panic=abort -C strip=symbols \
@@ -21,5 +26,5 @@ d8 --lib ~/lyren/build/android.jar --output build build/classes/com/onda/player/
 aapt package -f -M AndroidManifest.xml -S res -I ~/lyren/build/android.jar -F build/unsigned.apk
 (cd build && zip -uj unsigned.apk classes.dex)
 zip -u -0 build/unsigned.apk "lib/$ABI/libonda.so"
-apksigner sign --ks ~/onda-release.keystore --ks-key-alias onda --out ~/storage/downloads/onda.apk build/unsigned.apk
-ls -lh "lib/$ABI/libonda.so" ~/storage/downloads/onda.apk
+apksigner sign --ks ~/onda-release.keystore --ks-key-alias onda --out "$OUT_APK" build/unsigned.apk
+ls -lh "lib/$ABI/libonda.so" "$OUT_APK"
