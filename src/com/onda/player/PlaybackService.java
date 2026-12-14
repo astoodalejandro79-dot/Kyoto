@@ -42,6 +42,7 @@ public class PlaybackService extends Service {
     public static volatile long currentDurationMs = 0L;
     public static volatile long currentPositionMs = 0L;
     public static volatile boolean currentPlaying = false;
+    public static volatile boolean englishUi = false;
     public static volatile Bitmap currentArt = null;
 
     private PowerManager.WakeLock wakeLock;
@@ -229,7 +230,7 @@ public class PlaybackService extends Service {
             ? new Notification.Builder(this, CHANNEL_ID)
             : new Notification.Builder(this);
 
-        String formatLabel = currentMimeType.startsWith("video/") ? "Reproductor MP4" : "Reproductor MP3";
+        String formatLabel = currentMimeType.startsWith("video/") ? (englishUi ? "MP4 Player" : "Reproductor MP4") : (englishUi ? "MP3 Player" : "Reproductor MP3");
         int smallIconId = getResources().getIdentifier("ic_stat_onda", "drawable", getPackageName());
         if (smallIconId == 0) smallIconId = android.R.drawable.ic_media_play;
         b.setSmallIcon(smallIconId)
@@ -253,19 +254,19 @@ public class PlaybackService extends Service {
 
         Notification.Action prevAction = new Notification.Action.Builder(
             android.R.drawable.ic_media_previous,
-            "Anterior",
+            (englishUi ? "Previous" : "Anterior"),
             serviceAction(ACTION_PREV, 1)
         ).build();
 
         Notification.Action playPauseAction = new Notification.Action.Builder(
             currentPlaying ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play,
-            currentPlaying ? "Pausar" : "Reproducir",
+            currentPlaying ? (englishUi ? "Pause" : "Pausar") : (englishUi ? "Play" : "Reproducir"),
             serviceAction(ACTION_TOGGLE, 2)
         ).build();
 
         Notification.Action nextAction = new Notification.Action.Builder(
             android.R.drawable.ic_media_next,
-            "Siguiente",
+            (englishUi ? "Next" : "Siguiente"),
             serviceAction(ACTION_NEXT, 3)
         ).build();
 
