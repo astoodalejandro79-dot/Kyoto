@@ -29,6 +29,7 @@ import android.graphics.drawable.Drawable;
 import android.graphics.drawable.RippleDrawable;
 import android.media.MediaMetadataRetriever;
 import android.media.MediaPlayer;
+import android.media.AudioManager;
 import android.widget.SeekBar;
 import android.widget.Toast;
 import android.content.res.Configuration;
@@ -37,6 +38,7 @@ import android.media.MediaScannerConnection;
 import android.media.PlaybackParams;
 import android.net.Uri;
 import android.os.Build;
+import android.os.SystemClock;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
@@ -149,6 +151,7 @@ public class MainActivity extends Activity {
         private int holeBg = Color.parseColor("#141218");
         private float angle = 0f;
         private float spinVelocity = 0f;
+        private long lastTickMs = 0L;
         private boolean spinning = false;
         private int cachedSize = -1;
 
@@ -191,13 +194,22 @@ public class MainActivity extends Activity {
         }
 
         void step() {
-            float target = spinning ? 2.15f : 0f;
-            spinVelocity += (target - spinVelocity) * 0.14f;
-            if (Math.abs(spinVelocity) < 0.01f && !spinning) {
+            long now = SystemClock.uptimeMillis();
+            if (lastTickMs == 0L) {
+                lastTickMs = now;
+                return;
+            }
+            float dt = Math.min(0.05f, Math.max(0.001f, (now - lastTickMs) / 1000f));
+            lastTickMs = now;
+            float targetDegPerSec = spinning ? 32.0f : 0f;
+            float blend = Math.min(1f, dt * 4.5f);
+            spinVelocity += (targetDegPerSec - spinVelocity) * blend;
+            if (spinVelocity < 0.15f && !spinning) {
                 spinVelocity = 0f;
                 return;
             }
-            angle = (angle + spinVelocity) % 360f;
+            angle += spinVelocity * dt;
+            if (angle >= 36000f) angle -= 36000f;
             invalidate();
         }
 
@@ -824,13 +836,14 @@ public class MainActivity extends Activity {
     private int appearanceMode = 0;
     private String appLang = "es";
     private String tr(String es, String en) { return "en".equals(appLang) ? en : es; }
-    private boolean visualizerOn = false;
+    private boolean visualizerOn = true;
     private MiniVisualizerView miniVisualizer;
     private TextView vizToggleBtn;
     private TextView eqToggleBtn;
     private FrameLayout eqOverlay;
     private LinearLayout eqCard;
     private Equalizer audioEq;
+    private int audioEqSessionId = -1;
     private int eqPresetIdx = 0;
     private final short[] eqBandLevels = new short[]{0, 0, 0, 0, 0};
     private View homeGrabberBar;
@@ -840,13 +853,16 @@ public class MainActivity extends Activity {
     static class MiniVisualizerView extends View {
         private final Paint barPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final RectF rect = new RectF();
-        private final float[] heights = new float[18];
+        private final float[] heights = new float[32];
         private int barColor = Color.WHITE;
         private boolean active = false;
 
         MiniVisualizerView(Context ctx) {
             super(ctx);
-            for (int i = 0; i < heights.length; i++) heights[i] = 0.16f;
+            for (int i = 0; i < heights.length; i++) {
+                float env = 1.0f - 0.78f * Math.abs((i - 15.5f) / 15.5f);
+                heights[i] = Math.max(0.12f, 0.48f * env * (0.55f + 0.45f * (float) Math.abs(Math.sin(i * 0.9f))));
+            }
         }
 
         void setColor(int c) {
@@ -857,17 +873,18 @@ public class MainActivity extends Activity {
         void tick(boolean playing, long posMs) {
             active = playing;
             float t = posMs / 1000f;
+            float mid = (heights.length - 1) * 0.5f;
             for (int i = 0; i < heights.length; i++) {
+                float env = 1.0f - 0.76f * Math.abs((i - mid) / mid);
                 float target;
                 if (playing) {
-                    float w1 = (float) Math.abs(Math.sin(t * (3.4f + (i % 5) * 0.72f) + i * 0.58f));
-                    float w2 = (float) Math.abs(Math.cos(t * (2.1f + (i % 3) * 0.95f) - i * 0.37f));
-                    float centerBoost = 1.0f - 0.34f * Math.abs((i - 8.5f) / 8.5f);
-                    target = Math.max(0.14f, Math.min(1.0f, (0.20f + 0.78f * (w1 * 0.62f + w2 * 0.38f)) * centerBoost));
+                    float w1 = (float) Math.abs(Math.sin(t * (3.2f + (i % 6) * 0.65f) + i * 0.52f));
+                    float w2 = (float) Math.abs(Math.cos(t * (2.0f + (i % 4) * 0.85f) - i * 0.34f));
+                    target = Math.max(0.10f, Math.min(1.0f, (0.24f + 0.76f * (w1 * 0.6f + w2 * 0.4f)) * env));
                 } else {
-                    target = 0.12f;
+                    target = Math.max(0.10f, 0.32f * env);
                 }
-                heights[i] = heights[i] + (target - heights[i]) * (target > heights[i] ? 0.45f : 0.22f);
+                heights[i] = heights[i] + (target - heights[i]) * (target > heights[i] ? 0.42f : 0.20f);
             }
             invalidate();
         }
@@ -994,6 +1011,13 @@ public class MainActivity extends Activity {
     private boolean lyricAlignCenter = false;
     private int artCornerMode = 0;
     private boolean liquidGlassBeta = false;
+    private VinylDiscView bigVinylDisc;
+    private boolean quickLyricsEnabled = true;
+    private boolean libraryStyleModern = false;
+    private LinearLayout quickLyricsBox;
+    private TextView qlPrevTv;
+    private TextView qlCurTv;
+    private TextView qlNextTv;
     private FrameLayout splashOverlay;
     private FrameLayout bigArtWrap;
     private TextView nowTitle;
@@ -1038,6 +1062,15 @@ public class MainActivity extends Activity {
                 long mpos = 0L;
                 try { if (mp != null) mpos = mp.getCurrentPosition(); } catch (Exception ignored) {}
                 miniVisualizer.tick(isPlaying, mpos);
+            }
+            if (bigVinylDisc != null && artCornerMode == 3 && playerView != null && playerView.getVisibility() == View.VISIBLE) {
+                bigVinylDisc.setSpinning(isPlaying);
+                bigVinylDisc.step();
+            }
+            if (quickLyricsEnabled && quickLyricsBox != null && playerView != null && playerView.getVisibility() == View.VISIBLE) {
+                int qpos = 0;
+                try { if (mp != null) qpos = Math.max(0, mp.getCurrentPosition()); } catch (Exception ignored) {}
+                updateQuickLyricsPreview(qpos);
             }
             if (sleepEndMs > 0L && System.currentTimeMillis() >= sleepEndMs) {
                 sleepEndMs = 0L;
@@ -1147,6 +1180,8 @@ public class MainActivity extends Activity {
         lyricAlignCenter = prefs.getBoolean("lyric_align_center", false);
         artCornerMode = prefs.getInt("art_corner_mode", 0);
         liquidGlassBeta = prefs.getBoolean("liquid_glass_beta", false);
+        quickLyricsEnabled = prefs.getBoolean("quick_lyrics_inline", true);
+        libraryStyleModern = prefs.getBoolean("library_style_modern", false);
         themeIdx = prefs.getInt("theme", 0) % palettes.length;
         appearanceMode = prefs.getInt("appearance_mode", 0);
         String sysLang = Locale.getDefault().getLanguage();
@@ -1444,20 +1479,24 @@ public class MainActivity extends Activity {
         backBtnWrap = new FrameLayout(this);
         backIcon = new IconView(this, IconView.NOTE);
         backBtnWrap.setVisibility(View.INVISIBLE);
-        pTop.addView(backBtnWrap, new LinearLayout.LayoutParams(dp(40), dp(40)));
+        pTop.addView(backBtnWrap, new LinearLayout.LayoutParams(dp(38), dp(34)));
 
         nowAlbum = new TextView(this);
         nowAlbum.setGravity(Gravity.CENTER);
         nowAlbum.setSingleLine(true);
         nowAlbum.setEllipsize(TextUtils.TruncateAt.END);
-        nowAlbum.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-        nowAlbum.setPadding(dp(10), 0, dp(10), 0);
+        nowAlbum.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        nowAlbum.setAlpha(0.70f);
+        nowAlbum.setPadding(dp(8), 0, dp(8), 0);
         pTop.addView(nowAlbum, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        favBtnWrap = makeIconCircle(IconView.HEART_OUTLINE, 22);
-        favIcon = (IconView) favBtnWrap.getTag();
-        favBtnWrap.setOnClickListener(v -> toggleFavorite());
-        pTop.addView(favBtnWrap, new LinearLayout.LayoutParams(dp(40), dp(40)));
+        TextView moreMenuBtn = new TextView(this);
+        moreMenuBtn.setText("⋮");
+        moreMenuBtn.setGravity(Gravity.CENTER);
+        moreMenuBtn.setTextColor(Color.WHITE);
+        moreMenuBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f);
+        moreMenuBtn.setOnClickListener(v -> openPlayerOptionsDialog());
+        pTop.addView(moreMenuBtn, new LinearLayout.LayoutParams(dp(38), dp(34)));
         playerView.addView(pTop, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         bigArtWrap = new FrameLayout(this);
@@ -1471,11 +1510,13 @@ public class MainActivity extends Activity {
         bigArt.setScaleType(ImageView.ScaleType.CENTER_CROP);
         bigArtWrap.addView(bigArt, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        coverPickBtn = makePillBtn("Cambiar portada", 11, 6, 11);
+        bigVinylDisc = new VinylDiscView(this);
+        bigVinylDisc.setVisibility(View.GONE);
+        bigArtWrap.addView(bigVinylDisc, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        coverPickBtn = makePillBtn("Portada", 10, 6, 11);
         coverPickBtn.setTextColor(Color.WHITE);
-        coverPickBtn.setBackground(pill(Color.parseColor("#B0141218"), 99));
-        FrameLayout.LayoutParams cpLp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.END);
-        cpLp.setMargins(0, 0, dp(10), dp(10));
+        coverPickBtn.setBackground(pill(Color.parseColor("#38FFFFFF"), 99));
         coverPickBtn.setOnClickListener(v -> {
             Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
             intent.addCategory(Intent.CATEGORY_OPENABLE);
@@ -1496,25 +1537,29 @@ public class MainActivity extends Activity {
             }
             return true;
         });
-        bigArtWrap.addView(coverPickBtn, cpLp);
 
         onlineArtBtn = makePillBtn("HD online", 10, 6, 11);
         onlineArtBtn.setTextColor(Color.WHITE);
-        onlineArtBtn.setBackground(pill(Color.parseColor("#B0141218"), 99));
-        FrameLayout.LayoutParams oaLp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.START);
-        oaLp.setMargins(dp(10), 0, 0, dp(10));
+        onlineArtBtn.setBackground(pill(Color.parseColor("#38FFFFFF"), 99));
         onlineArtBtn.setOnClickListener(v -> {
             if (currentTrack != null) {
                 toggleOnlineCoverForTrack(currentTrack);
             }
         });
-        bigArtWrap.addView(onlineArtBtn, oaLp);
 
         applyCoverCornerOutline();
 
-        LinearLayout.LayoutParams aLp = new LinearLayout.LayoutParams(dp(292), dp(292));
-        aLp.setMargins(0, dp(22), 0, dp(20));
+        LinearLayout.LayoutParams aLp = new LinearLayout.LayoutParams(dp(220), dp(220));
+        aLp.setMargins(0, dp(6), 0, dp(8));
         playerView.addView(bigArtWrap, aLp);
+
+        onlineArtBtn.setBackground(pill(Color.parseColor("#2BFFFFFF"), 99));
+        onlineArtBtn.setPadding(dp(12), dp(5), dp(12), dp(5));
+        onlineArtBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        LinearLayout.LayoutParams hdLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hdLp.setMargins(0, 0, 0, dp(8));
+        playerView.addView(onlineArtBtn, hdLp);
 
         nowTitle = new TextView(this);
         nowTitle.setGravity(Gravity.CENTER);
@@ -1534,9 +1579,9 @@ public class MainActivity extends Activity {
         playerView.addView(nowArtist, arLp);
 
         miniVisualizer = new MiniVisualizerView(this);
-        miniVisualizer.setVisibility(View.GONE);
-        LinearLayout.LayoutParams mvLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(34));
-        mvLp.setMargins(dp(14), 0, dp(14), dp(6));
+        miniVisualizer.setVisibility(visualizerOn ? View.VISIBLE : View.GONE);
+        LinearLayout.LayoutParams mvLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42));
+        mvLp.setMargins(dp(8), 0, dp(8), dp(2));
         playerView.addView(miniVisualizer, mvLp);
 
         waveSeek = new WaveSeekBar(this);
@@ -1554,8 +1599,39 @@ public class MainActivity extends Activity {
         times.addView(curTimeTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         times.addView(totTimeTv);
         LinearLayout.LayoutParams tmLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        tmLp.setMargins(dp(8), dp(2), dp(8), dp(14));
+        tmLp.setMargins(dp(8), dp(2), dp(8), dp(8));
         playerView.addView(times, tmLp);
+
+        quickLyricsBox = new LinearLayout(this);
+        quickLyricsBox.setOrientation(LinearLayout.VERTICAL);
+        quickLyricsBox.setGravity(Gravity.CENTER_HORIZONTAL);
+        quickLyricsBox.setPadding(dp(12), dp(6), dp(12), dp(8));
+        quickLyricsBox.setVisibility(quickLyricsEnabled ? View.VISIBLE : View.GONE);
+        qlPrevTv = new TextView(this);
+        qlPrevTv.setGravity(Gravity.CENTER);
+        qlPrevTv.setSingleLine(true);
+        qlPrevTv.setEllipsize(TextUtils.TruncateAt.END);
+        qlPrevTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        qlPrevTv.setAlpha(0.50f);
+        qlCurTv = new TextView(this);
+        qlCurTv.setGravity(Gravity.CENTER);
+        qlCurTv.setSingleLine(true);
+        qlCurTv.setEllipsize(TextUtils.TruncateAt.END);
+        qlCurTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        qlCurTv.setTypeface(Typeface.DEFAULT_BOLD);
+        qlNextTv = new TextView(this);
+        qlNextTv.setGravity(Gravity.CENTER);
+        qlNextTv.setSingleLine(true);
+        qlNextTv.setEllipsize(TextUtils.TruncateAt.END);
+        qlNextTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        qlNextTv.setAlpha(0.50f);
+        quickLyricsBox.addView(qlPrevTv);
+        quickLyricsBox.addView(qlCurTv);
+        quickLyricsBox.addView(qlNextTv);
+        quickLyricsBox.setOnClickListener(v -> toggleLyricsPanel());
+        LinearLayout.LayoutParams qlLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        qlLp.setMargins(0, 0, 0, dp(8));
+        playerView.addView(quickLyricsBox, qlLp);
 
         LinearLayout primaryControls = new LinearLayout(this);
         primaryControls.setOrientation(LinearLayout.HORIZONTAL);
@@ -1572,55 +1648,109 @@ public class MainActivity extends Activity {
         nextWrap = makeIconCircle(IconView.NEXT, 22);
         nextIcon = (IconView) nextWrap.getTag();
 
-        View[] mainRow = new View[]{prevWrap, rewWrap, playWrap, fwdWrap, nextWrap};
+        shuffleWrap = makeIconCircle(IconView.SHUFFLE, 19);
+        shuffleIcon = (IconView) shuffleWrap.getTag();
+        repeatWrap = makeIconCircle(IconView.REPEAT, 19);
+        repeatIcon = (IconView) repeatWrap.getTag();
+        View[] mainRow = new View[]{shuffleWrap, prevWrap, playWrap, nextWrap, repeatWrap};
         for (View b : mainRow) {
             boolean isMain = (b == playWrap);
-            LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(dp(isMain ? 76 : 46), dp(isMain ? 62 : 46));
-            bLp.setMargins(dp(5), 0, dp(5), 0);
+            LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(dp(isMain ? 60 : 44), dp(isMain ? 60 : 44));
+            bLp.setMargins(dp(7), 0, dp(7), 0);
             primaryControls.addView(b, bLp);
         }
         playerView.addView(primaryControls);
 
         LinearLayout utilRow = new LinearLayout(this);
         utilRow.setOrientation(LinearLayout.HORIZONTAL);
-        utilRow.setGravity(Gravity.CENTER);
-        shuffleWrap = makeIconCircle(IconView.SHUFFLE, 20);
-        shuffleIcon = (IconView) shuffleWrap.getTag();
-        speedBtn = makePillBtn("1×", 16, 9, 12);
-        lyricsWrap = makeIconCircle(IconView.MIC, 20);
+        utilRow.setGravity(Gravity.CENTER_VERTICAL);
+        speedBtn = makePillBtn("1×", 8, 5, 10.5f);
+        vizToggleBtn = makePillBtn("Viz", 8, 5, 10.5f);
+        eqToggleBtn = makePillBtn("EQ", 8, 5, 10.5f);
+        eqToggleBtn.setOnClickListener(v -> openEqModal());
+        favBtnWrap = makeIconCircle(IconView.HEART_OUTLINE, 24);
+        favIcon = (IconView) favBtnWrap.getTag();
+        favBtnWrap.setOnClickListener(v -> toggleFavorite());
+        lyricsWrap = makeIconCircle(IconView.MIC, 24);
         lyricsIcon = (IconView) lyricsWrap.getTag();
         lyricsWrap.setOnClickListener(v -> toggleLyricsPanel());
-        repeatWrap = makeIconCircle(IconView.REPEAT, 20);
-        repeatIcon = (IconView) repeatWrap.getTag();
 
-        LinearLayout.LayoutParams uSide = new LinearLayout.LayoutParams(dp(44), dp(40));
-        uSide.setMargins(dp(6), 0, dp(6), 0);
-        LinearLayout.LayoutParams uMid = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40));
-        uMid.setMargins(dp(6), 0, dp(6), 0);
-        vizToggleBtn = makePillBtn("Viz", 11, 8, 11.5f);
-        vizToggleBtn.setOnClickListener(v -> {
-            visualizerOn = !visualizerOn;
-            if (miniVisualizer != null) {
-                miniVisualizer.setVisibility(visualizerOn ? View.VISIBLE : View.GONE);
-                if (visualizerOn) {
-                    miniVisualizer.setAlpha(0f);
-                    miniVisualizer.setScaleY(0.4f);
-                    miniVisualizer.animate().alpha(1f).scaleY(1f).setDuration(220).setInterpolator(new OvershootInterpolator(1.08f)).start();
+        TextView volIcon = new TextView(this);
+        volIcon.setText("♪");
+        volIcon.setTextColor(Color.parseColor("#F0FFFFFF"));
+        volIcon.setTextSize(TypedValue.COMPLEX_UNIT_SP, 23f);
+        volIcon.setPadding(dp(2), 0, dp(8), 0);
+        utilRow.addView(volIcon);
+
+        final AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        final float[] volFrac = new float[]{
+            am != null
+                ? Math.max(0f, Math.min(1f, am.getStreamVolume(AudioManager.STREAM_MUSIC) / (float) Math.max(1, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC))))
+                : 0.7f
+        };
+        final View volBar = new View(this) {
+            private final Paint bgP = new Paint(Paint.ANTI_ALIAS_FLAG);
+            private final Paint fgP = new Paint(Paint.ANTI_ALIAS_FLAG);
+            private final RectF r = new RectF();
+            @Override
+            protected void onDraw(Canvas c) {
+                int w = getWidth();
+                int h = getHeight();
+                if (w <= 0 || h <= 0) return;
+                float barH = dp(8);
+                float top = (h - barH) * 0.5f;
+                float rad = barH * 0.5f;
+                bgP.setColor(Color.parseColor("#4DFFFFFF"));
+                r.set(0f, top, w, top + barH);
+                c.drawRoundRect(r, rad, rad, bgP);
+                float fw = Math.max(0f, Math.min(w, w * volFrac[0]));
+                if (fw > 1f) {
+                    fgP.setColor(Color.WHITE);
+                    r.set(0f, top, fw, top + barH);
+                    c.drawRoundRect(r, rad, rad, fgP);
                 }
             }
-            applyPalette();
+        };
+        volBar.setOnTouchListener((v, ev) -> {
+            int act = ev.getActionMasked();
+            if (act == MotionEvent.ACTION_DOWN || act == MotionEvent.ACTION_MOVE || act == MotionEvent.ACTION_UP) {
+                if (v.getParent() != null) v.getParent().requestDisallowInterceptTouchEvent(true);
+                float f = Math.max(0f, Math.min(1f, ev.getX() / (float) Math.max(1, v.getWidth())));
+                volFrac[0] = f;
+                v.invalidate();
+                if (am != null) {
+                    int maxV = Math.max(1, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
+                    try { am.setStreamVolume(AudioManager.STREAM_MUSIC, Math.round(f * maxV), 0); } catch (Exception ignored) {}
+                }
+                return true;
+            }
+            return false;
         });
-        eqToggleBtn = makePillBtn("EQ", 11, 8, 11.5f);
-        eqToggleBtn.setOnClickListener(v -> openEqModal());
+        LinearLayout.LayoutParams vbLp = new LinearLayout.LayoutParams(0, dp(34), 1f);
+        vbLp.setMargins(dp(2), 0, dp(10), 0);
+        utilRow.addView(volBar, vbLp);
 
-        utilRow.addView(shuffleWrap, uSide);
-        utilRow.addView(speedBtn, uMid);
-        utilRow.addView(vizToggleBtn, uMid);
-        utilRow.addView(eqToggleBtn, uMid);
-        utilRow.addView(lyricsWrap, uSide);
-        utilRow.addView(repeatWrap, uSide);
+        eqToggleBtn.setBackground(null);
+        eqToggleBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
+        eqToggleBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        eqToggleBtn.setPadding(dp(6), dp(4), dp(6), dp(4));
+        LinearLayout.LayoutParams uEq = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(42));
+        uEq.setMargins(0, 0, dp(4), 0);
+        utilRow.addView(eqToggleBtn, uEq);
+        LinearLayout.LayoutParams uIcon = new LinearLayout.LayoutParams(dp(42), dp(42));
+        uIcon.setMargins(dp(1), 0, dp(1), 0);
+        utilRow.addView(favBtnWrap, uIcon);
+        utilRow.addView(lyricsWrap, uIcon);
 
-        LinearLayout.LayoutParams urLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        // Scale up ALL player icons except Play/Pause to crisp 28dp
+        IconView[] enlarged = new IconView[]{shuffleIcon, prevIcon, nextIcon, repeatIcon, favIcon, lyricsIcon};
+        for (IconView iv : enlarged) {
+            if (iv != null) {
+                iv.setLayoutParams(new FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER));
+            }
+        }
+
+        LinearLayout.LayoutParams urLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42));
         urLp.setMargins(0, dp(16), 0, 0);
         playerView.addView(utilRow, urLp);
 
@@ -2034,7 +2164,7 @@ public class MainActivity extends Activity {
         drawerPanel.setPadding(dp(18), dp(26), dp(18), dp(22));
         drawerPanel.setClickable(true);
         TextView drHeader = new TextView(this);
-        drHeader.setText("Onda · Definitive Update");
+        drHeader.setText("Onda · Vinyl Edition");
         drHeader.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f);
         drHeader.setTypeface(Typeface.DEFAULT_BOLD);
         drawerPanel.addView(drHeader);
@@ -2052,7 +2182,7 @@ public class MainActivity extends Activity {
             "Favoritos",
             "Videos MP4",
             "Buscar música (BETA)",
-            "Novedades · Definitive Update",
+            "Novedades · Vinyl Edition",
             "Ajustes"
         };
         int[] drIcons = new int[]{
@@ -2116,7 +2246,7 @@ public class MainActivity extends Activity {
         changelogCard.setPadding(dp(22), dp(22), dp(22), dp(20));
         changelogCard.setClickable(true);
         TextView clTitle = new TextView(this);
-        clTitle.setText("Novedades · Definitive Update");
+        clTitle.setText("Novedades · Vinyl Edition");
         clTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f);
         clTitle.setTypeface(Typeface.DEFAULT_BOLD);
         changelogCard.addView(clTitle);
@@ -2188,7 +2318,7 @@ public class MainActivity extends Activity {
         splashOverlay.addView(splashInner, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
         root.addView(splashOverlay, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        if (!"Definitive Update".equals(prefs.getString("seen_changelog_ver", ""))) {
+        if (!"Vinyl Edition".equals(prefs.getString("seen_changelog_ver", ""))) {
             ui.postDelayed(this::showChangelogModal, 1720);
         }
 
@@ -2350,7 +2480,7 @@ public class MainActivity extends Activity {
         zCover.addView(makeSectionHeader(tr("Forma de portada", "Cover shape"), 0, p));
         LinearLayout shapeRow = new LinearLayout(this);
         shapeRow.setOrientation(LinearLayout.HORIZONTAL);
-        String[] shLabels = new String[]{tr("Curva", "Rounded"), tr("Suave", "Soft"), tr("Circular", "Circle")};
+        String[] shLabels = new String[]{tr("Curva", "Rounded"), tr("Suave", "Soft"), tr("Circular", "Circle"), tr("Vinilo", "Vinyl")};
         for (int i = 0; i < shLabels.length; i++) {
             final int mode = i;
             TextView b = makePillBtn(shLabels[i], 8, 9, 11.5f);
@@ -2370,6 +2500,31 @@ public class MainActivity extends Activity {
         }
         zCover.addView(shapeRow);
         settingsContent.addView(zCover);
+
+        // Zona 3b: Estilo de biblioteca (Moderna / Clásica)
+        LinearLayout zLib = makeSettingsZone(p);
+        zLib.addView(makeSectionHeader(tr("Lista de canciones", "Song list style"), 0, p));
+        LinearLayout libStyleRow = new LinearLayout(this);
+        libStyleRow.setOrientation(LinearLayout.HORIZONTAL);
+        String[] lsLabels = new String[]{tr("Moderna", "Modern"), tr("Clásica", "Classic")};
+        for (int i = 0; i < 2; i++) {
+            final boolean isMod = (i == 0);
+            TextView b = makePillBtn(lsLabels[i], 10, 9, 11.5f);
+            boolean on = (libraryStyleModern == isMod);
+            b.setTextColor(on ? p.onPrimary : p.on);
+            b.setBackground(pill(on ? p.primary : cardFill, 14));
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i == 0) blp.setMargins(0, 0, dp(6), 0);
+            b.setOnClickListener(v -> {
+                libraryStyleModern = isMod;
+                prefs.edit().putBoolean("library_style_modern", isMod).apply();
+                if (adapter != null) adapter.notifyDataSetChanged();
+                rebuildSettingsContent();
+            });
+            libStyleRow.addView(b, blp);
+        }
+        zLib.addView(libStyleRow);
+        settingsContent.addView(zLib);
 
         // Zona 4: Letras
         LinearLayout zLyrics = makeSettingsZone(p);
@@ -2415,6 +2570,23 @@ public class MainActivity extends Activity {
             alignRow.addView(b, blp);
         }
         zLyrics.addView(alignRow, arLp);
+        TextView qlBtn = makePillBtn(
+            quickLyricsEnabled
+                ? tr("Letra de acceso rápido · Activada", "Quick-access lyrics · On")
+                : tr("Letra de acceso rápido · Desactivada", "Quick-access lyrics · Off"),
+            10, 9, 11.5f
+        );
+        qlBtn.setTextColor(quickLyricsEnabled ? p.onPrimary : p.on);
+        qlBtn.setBackground(pill(quickLyricsEnabled ? p.primary : cardFill, 14));
+        LinearLayout.LayoutParams qlbLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        qlbLp.setMargins(0, dp(8), 0, 0);
+        qlBtn.setOnClickListener(v -> {
+            quickLyricsEnabled = !quickLyricsEnabled;
+            prefs.edit().putBoolean("quick_lyrics_inline", quickLyricsEnabled).apply();
+            if (quickLyricsBox != null) quickLyricsBox.setVisibility(quickLyricsEnabled ? View.VISIBLE : View.GONE);
+            rebuildSettingsContent();
+        });
+        zLyrics.addView(qlBtn, qlbLp);
         settingsContent.addView(zLyrics);
 
         settingsContent.addView(makeSectionHeader("Tema de color", 0, p));
@@ -3005,7 +3177,11 @@ public class MainActivity extends Activity {
         try {
             int sid = mp.getAudioSessionId();
             if (sid <= 0) return;
-            if (audioEq == null) {
+            if (audioEq == null || audioEqSessionId != sid) {
+                if (audioEq != null) {
+                    try { audioEq.release(); } catch (Exception ignored) {}
+                }
+                audioEqSessionId = sid;
                 audioEq = new Equalizer(0, sid);
                 audioEq.setEnabled(true);
             }
@@ -3018,6 +3194,38 @@ public class MainActivity extends Activity {
                 audioEq.setBandLevel(b, lv);
             }
         } catch (Exception ignored) {}
+    }
+
+    private void openPlayerOptionsDialog() {
+        String[] opts = new String[]{
+            idleOnlineBtnLabel(),
+            tr("Cambiar portada", "Change cover"),
+            tr("Velocidad: ", "Speed: ") + speeds[speedIdx] + "×",
+            visualizerOn ? tr("Ocultar visualizador", "Hide visualizer") : tr("Mostrar visualizador", "Show visualizer")
+        };
+        new android.app.AlertDialog.Builder(this)
+            .setTitle(currentTrack != null ? currentTrack.title : "Onda")
+            .setItems(opts, (d, which) -> {
+                if (which == 0 && currentTrack != null) {
+                    toggleOnlineCoverForTrack(currentTrack);
+                } else if (which == 1) {
+                    Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                    intent.addCategory(Intent.CATEGORY_OPENABLE);
+                    intent.setType("image/*");
+                    startActivityForResult(intent, REQ_PICK_COVER);
+                } else if (which == 2) {
+                    speedIdx = (speedIdx + 1) % speeds.length;
+                    if (speedBtn != null) speedBtn.setText(speeds[speedIdx] + "×");
+                    applyPlaybackSpeed();
+                } else if (which == 3) {
+                    visualizerOn = !visualizerOn;
+                    if (miniVisualizer != null) {
+                        miniVisualizer.setVisibility(visualizerOn ? View.VISIBLE : View.GONE);
+                    }
+                    applyPalette();
+                }
+            })
+            .show();
     }
 
     private void openEqModal() {
@@ -3129,12 +3337,47 @@ public class MainActivity extends Activity {
         eqCard.addView(closeBtn, cbLp);
     }
 
+    private void updateQuickLyricsPreview(int posMs) {
+        if (quickLyricsBox == null || qlPrevTv == null || qlCurTv == null || qlNextTv == null) return;
+        Palette p = palettes[themeIdx];
+        qlPrevTv.setTextColor(p.muted);
+        qlCurTv.setTextColor(p.on);
+        qlNextTv.setTextColor(p.muted);
+        if (activeLyricLines == null || activeLyricLines.isEmpty()) {
+            qlPrevTv.setText("");
+            qlCurTv.setText(currentTrack != null ? tr("Toca para ver la letra completa", "Tap to open full lyrics") : "");
+            qlNextTv.setText("");
+            return;
+        }
+        if (!lyricsSynced) {
+            qlPrevTv.setText(activeLyricLines.get(0).text);
+            qlCurTv.setText(activeLyricLines.size() > 1 ? activeLyricLines.get(1).text : "");
+            qlNextTv.setText(activeLyricLines.size() > 2 ? activeLyricLines.get(2).text : "");
+            return;
+        }
+        int idx = 0;
+        for (int i = 0; i < activeLyricLines.size(); i++) {
+            int st = activeLyricLines.get(i).timeMs + currentLyricOffsetMs;
+            if (posMs >= st) idx = i;
+            else break;
+        }
+        String prev = (idx > 0) ? activeLyricLines.get(idx - 1).text : "";
+        String cur = activeLyricLines.get(idx).isBreak ? "♫" : activeLyricLines.get(idx).text;
+        String nxt = (idx + 1 < activeLyricLines.size())
+            ? (activeLyricLines.get(idx + 1).isBreak ? "♫" : activeLyricLines.get(idx + 1).text)
+            : "";
+        qlPrevTv.setText(prev);
+        qlCurTv.setText(cur);
+        qlNextTv.setText(nxt);
+    }
+
     private void applyCoverCornerOutline() {
         if (bigArtWrap == null) return;
         final int mode = artCornerMode;
         Palette p = palettes[themeIdx];
-        int bgRad = mode == 1 ? 8 : (mode == 2 ? 200 : 26);
-        bigArtWrap.setBackground(pill(p.s2, bgRad));
+        boolean vinylMode = (mode == 3);
+        int bgRad = mode == 1 ? 8 : ((mode == 2 || vinylMode) ? 200 : 26);
+        bigArtWrap.setBackground(vinylMode ? null : pill(p.s2, bgRad));
         bigArtWrap.setOutlineProvider(new ViewOutlineProvider() {
             @Override
             public void getOutline(View view, Outline outline) {
@@ -3142,7 +3385,7 @@ public class MainActivity extends Activity {
                 int h = view.getHeight();
                 if (w <= 0 || h <= 0) return;
                 float r;
-                if (mode == 2) {
+                if (mode == 2 || vinylMode) {
                     r = Math.min(w, h) * 0.5f;
                 } else if (mode == 1) {
                     r = dp(8);
@@ -3154,6 +3397,24 @@ public class MainActivity extends Activity {
         });
         bigArtWrap.setClipToOutline(true);
         bigArtWrap.invalidateOutline();
+        if (bigVinylDisc != null) {
+            bigVinylDisc.setVisibility(vinylMode ? View.VISIBLE : View.GONE);
+            bigVinylDisc.setColors(p.primary, p.container, p.bg);
+            bigVinylDisc.setSpinning(vinylMode && isPlaying);
+            if (currentTrack != null) {
+                Bitmap art = fullArtCache.get(currentTrack.id);
+                if (art == null) art = thumbCache.get(currentTrack.id);
+                String letter = currentTrack.title.isEmpty() ? "♪" : currentTrack.title.substring(0, 1).toUpperCase(Locale.US);
+                bigVinylDisc.setArtwork(art, letter);
+            }
+        }
+        if (vinylMode) {
+            if (bigArt != null) bigArt.setVisibility(View.GONE);
+            if (bigArtLetter != null) bigArtLetter.setVisibility(View.GONE);
+        } else if (bigArt != null && currentTrack != null && fullArtCache.get(currentTrack.id) != null) {
+            bigArt.setVisibility(View.VISIBLE);
+            if (bigArtLetter != null) bigArtLetter.setVisibility(View.GONE);
+        }
     }
 
     private GradientDrawable glassSurface(int baseColor, int radiusDp) {
@@ -3190,7 +3451,7 @@ public class MainActivity extends Activity {
     private void applyLanguageLabels() {
         if (tabAll != null) tabAll.setText(tr("Canciones", "Songs"));
         if (tabFavs != null) tabFavs.setText(tr("Favoritos", "Favorites"));
-        if (coverPickBtn != null) coverPickBtn.setText(tr("Cambiar portada", "Change cover"));
+        if (coverPickBtn != null) coverPickBtn.setText(tr("Portada", "Cover"));
         if (onlineArtBtn != null) onlineArtBtn.setText(idleOnlineBtnLabel());
         if (drawerPanel != null) {
             String[] drEs = new String[]{
@@ -3198,7 +3459,7 @@ public class MainActivity extends Activity {
                 "Favoritos",
                 "Videos MP4",
                 "Buscar música (BETA)",
-                "Novedades · Definitive Update",
+                "Novedades · Vinyl Edition",
                 "Ajustes"
             };
             String[] drEn = new String[]{
@@ -3206,7 +3467,7 @@ public class MainActivity extends Activity {
                 "Favorites",
                 "MP4 Videos",
                 "Search music (BETA)",
-                "What's new · Definitive Update",
+                "What's new · Vinyl Edition",
                 "Settings"
             };
             int rowIdx = 0;
@@ -3236,7 +3497,13 @@ public class MainActivity extends Activity {
             homeGrabberBar.setBackground(pill(withAlpha(p.on, 110), 99));
         }
         if (miniVisualizer != null) {
-            miniVisualizer.setColor(p.primary);
+            miniVisualizer.setColor(Color.parseColor("#D8FFFFFF"));
+        }
+        if (playerView != null && customBgBitmap == null) {
+            playerView.setBackground(new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{Color.parseColor("#282634"), Color.parseColor("#17161E"), Color.parseColor("#0E0D12")}
+            ));
         }
         applyCoverCornerOutline();
         if (vizToggleBtn != null) {
@@ -3244,8 +3511,8 @@ public class MainActivity extends Activity {
             vizToggleBtn.setBackground(liquidGlassBeta ? glassSurface(visualizerOn ? p.primary : p.s2, 99) : pill(visualizerOn ? p.primary : p.s2, 99));
         }
         if (eqToggleBtn != null) {
-            eqToggleBtn.setTextColor(p.on);
-            eqToggleBtn.setBackground(liquidGlassBeta ? glassSurface(p.s2, 99) : pill(p.s2, 99));
+            eqToggleBtn.setTextColor(withAlpha(p.on, 225));
+            eqToggleBtn.setBackground(null);
         }
         if (miniBar != null && liquidGlassBeta) {
             miniBar.setBackground(glassSurface(p.s1, 22));
@@ -3261,7 +3528,14 @@ public class MainActivity extends Activity {
         }
         libraryView.setBackgroundColor(hasBg ? Color.TRANSPARENT : p.bg);
         settingsView.setBackgroundColor(hasBg ? Color.TRANSPARENT : p.bg);
-        playerView.setBackgroundColor(hasBg ? Color.TRANSPARENT : p.bg);
+        if (hasBg) {
+            playerView.setBackgroundColor(Color.TRANSPARENT);
+        } else {
+            playerView.setBackground(new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{Color.parseColor("#282634"), Color.parseColor("#17161E"), Color.parseColor("#0E0D12")}
+            ));
+        }
 
         int s1Fill = hasBg ? withAlpha(p.s1, 224) : p.s1;
         int s2Fill = hasBg ? withAlpha(p.s2, 224) : p.s2;
@@ -3348,7 +3622,7 @@ public class MainActivity extends Activity {
 
         backBtnWrap.setBackground(pill(s2Fill, 99));
         backIcon.setIcon(IconView.CHEVRON_DOWN, p.on);
-        favBtnWrap.setBackground(pill(s2Fill, 99));
+        favBtnWrap.setBackground(null);
         boolean isFav = currentTrack != null && favIds.contains(String.valueOf(currentTrack.id));
         favIcon.setIcon(isFav ? IconView.HEART_FILLED : IconView.HEART_OUTLINE, isFav ? p.tertiary : p.muted);
 
@@ -3361,7 +3635,7 @@ public class MainActivity extends Activity {
         totTimeTv.setTextColor(p.muted);
         waveSeek.setColors(p.primary, s3Fill);
 
-        prevWrap.setBackground(pill(s2Fill, 99));
+        prevWrap.setBackground(null);
         prevIcon.setIcon(IconView.PREV, p.on);
         rewWrap.setBackground(pill(s2Fill, 99));
         rewIcon.setIcon(IconView.REW10, p.on);
@@ -3369,13 +3643,13 @@ public class MainActivity extends Activity {
         playIcon.setIcon(isPlaying ? IconView.PAUSE : IconView.PLAY, p.onPrimary);
         fwdWrap.setBackground(pill(s2Fill, 99));
         fwdIcon.setIcon(IconView.FWD10, p.on);
-        nextWrap.setBackground(pill(s2Fill, 99));
+        nextWrap.setBackground(null);
         nextIcon.setIcon(IconView.NEXT, p.on);
 
-        shuffleWrap.setBackground(pill(shuffle ? p.container : s2Fill, 99));
+        shuffleWrap.setBackground(null);
         shuffleIcon.setIcon(IconView.SHUFFLE, shuffle ? p.primary : p.muted);
         boolean lyrOpen = (lyricsPanel != null && lyricsPanel.getVisibility() == View.VISIBLE);
-        lyricsWrap.setBackground(pill(lyrOpen ? p.container : s2Fill, 99));
+        lyricsWrap.setBackground(null);
         lyricsIcon.setIcon(IconView.MIC, lyrOpen ? p.primary : p.muted);
         if (lyricsPanel != null) {
             int topTint = blendColor(Color.parseColor("#111018"), p.primary, 0.34f);
@@ -3386,7 +3660,7 @@ public class MainActivity extends Activity {
         syncLyricsPlayButton();
         updateBanner.setBackground(pill(p.container, 99));
         updateBanner.setTextColor(p.primary);
-        repeatWrap.setBackground(pill(repeat ? p.container : s2Fill, 99));
+        repeatWrap.setBackground(null);
         repeatIcon.setIcon(IconView.REPEAT, repeat ? p.primary : p.muted);
         speedBtn.setBackground(pill(s2Fill, 99));
         speedBtn.setTextColor(p.on);
@@ -3684,6 +3958,15 @@ public class MainActivity extends Activity {
     }
 
     private void applyArtBitmap(ImageView target, TextView fallbackLetter, Bitmap bmp, boolean heroView) {
+        if (target == bigArt && artCornerMode == 3) {
+            target.setVisibility(View.GONE);
+            if (fallbackLetter != null) fallbackLetter.setVisibility(View.GONE);
+            if (bigVinylDisc != null && currentTrack != null) {
+                String lt = currentTrack.title.isEmpty() ? "♪" : currentTrack.title.substring(0, 1).toUpperCase(Locale.US);
+                bigVinylDisc.setArtwork(bmp, lt);
+            }
+            return;
+        }
         if (heroView) {
             int maxSide = Math.max(bmp.getWidth(), bmp.getHeight());
             target.setScaleType(maxSide < 360 ? ImageView.ScaleType.FIT_CENTER : ImageView.ScaleType.CENTER_CROP);
@@ -5426,17 +5709,38 @@ public class MainActivity extends Activity {
         );
     }
 
+    private volatile int playSeq = 0;
+
     private void playTrack(Track t, boolean openScreen) {
+        if (t == null) return;
+        final int seq = ++playSeq;
         currentTrack = t;
+        if (adapter != null) {
+            adapter.notifyDataSetChanged();
+        }
+        final MediaPlayer oldMp = mp;
+        mp = null;
+        if (oldMp != null) {
+            try { oldMp.setOnCompletionListener(null); } catch (Exception ignored) {}
+            try { oldMp.setOnPreparedListener(null); } catch (Exception ignored) {}
+            try { oldMp.setOnErrorListener(null); } catch (Exception ignored) {}
+            artPool.execute(() -> {
+                try { oldMp.stop(); } catch (Exception ignored) {}
+                try { oldMp.reset(); } catch (Exception ignored) {}
+                try { oldMp.release(); } catch (Exception ignored) {}
+            });
+        }
         try {
-            if (mp != null) {
-                mp.reset();
-            } else {
-                mp = new MediaPlayer();
-            }
-            mp.setDataSource(this, t.uri);
-            mp.setLooping(repeat);
-            mp.setOnPreparedListener(player -> {
+            final MediaPlayer fresh = new MediaPlayer();
+            mp = fresh;
+            fresh.setDataSource(this, t.uri);
+            fresh.setLooping(repeat);
+            fresh.setOnErrorListener((player, what, extra) -> true);
+            fresh.setOnPreparedListener(player -> {
+                if (seq != playSeq || mp != player) {
+                    try { player.release(); } catch (Exception ignored) {}
+                    return;
+                }
                 applyPlaybackSpeed();
                 applyAudioEqualizer();
                 player.setVolume(smoothFade ? 0.05f : 1f, smoothFade ? 0.05f : 1f);
@@ -5449,10 +5753,19 @@ public class MainActivity extends Activity {
                 applyPalette();
                 pushMediaNotification();
             });
-            mp.setOnCompletionListener(player -> {
-                if (!repeat) skipTrack(1);
+            fresh.setOnCompletionListener(player -> {
+                if (seq != playSeq || mp != player || repeat) return;
+                int dur = 0;
+                int pos = 0;
+                try {
+                    dur = player.getDuration();
+                    pos = player.getCurrentPosition();
+                } catch (Exception ignored) {}
+                if (dur <= 1500 || pos >= Math.max(500, dur - 1500)) {
+                    skipTrack(1);
+                }
             });
-            mp.prepareAsync();
+            fresh.prepareAsync();
         } catch (Exception ignored) {}
 
         boolean miniWasHidden = (miniBar.getVisibility() != View.VISIBLE);
@@ -5498,6 +5811,9 @@ public class MainActivity extends Activity {
             }
         }
         applyPalette();
+        if (quickLyricsEnabled && currentTrack != null) {
+            loadLyricsForTrack(currentTrack);
+        }
     }
 
     private void togglePlayPause() {
@@ -5564,20 +5880,81 @@ public class MainActivity extends Activity {
         public int getCount() { return shownTracks.size(); }
         public Object getItem(int pos) { return shownTracks.get(pos); }
         public long getItemId(int pos) { return shownTracks.get(pos).id; }
+        private int resolveSingleActivePos() {
+            if (currentTrack == null) return -1;
+            String curUri = currentTrack.uri != null ? currentTrack.uri.toString() : "";
+            if (!curUri.isEmpty()) {
+                for (int i = 0; i < shownTracks.size(); i++) {
+                    Track cand = shownTracks.get(i);
+                    if (cand.uri != null && curUri.equals(cand.uri.toString())) {
+                        return i;
+                    }
+                }
+            }
+            if (currentTrack.id > 0L) {
+                for (int i = 0; i < shownTracks.size(); i++) {
+                    if (shownTracks.get(i).id == currentTrack.id) {
+                        return i;
+                    }
+                }
+            }
+            return -1;
+        }
+
         public View getView(int pos, View convertView, ViewGroup parent) {
             Palette p = palettes[themeIdx];
             Track t = shownTracks.get(pos);
+            boolean active = (pos == resolveSingleActivePos());
+
+            FrameLayout wrapper = new FrameLayout(MainActivity.this);
+            wrapper.setPadding(0, dp(libraryStyleModern ? 3 : 1), 0, dp(libraryStyleModern ? 3 : 1));
+
             LinearLayout row = new LinearLayout(MainActivity.this);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(dp(10), dp(8), dp(10), dp(8));
-            boolean active = currentTrack != null && currentTrack.id == t.id;
-            int baseColor = active ? p.container : p.s2;
-            int cardColor = customBgBitmap != null ? withAlpha(baseColor, 224) : baseColor;
-            row.setBackground(roundedCardRipple(cardColor, withAlpha(p.primary, 68), 20));
+            if (libraryStyleModern) {
+                row.setPadding(dp(12), dp(11), dp(12), dp(11));
+                int baseColor = active ? p.container : p.s1;
+                if (liquidGlassBeta) {
+                    GradientDrawable gd = glassSurface(baseColor, 18);
+                    if (active) {
+                        gd.setStroke(Math.max(2, dp(1)), p.primary);
+                    }
+                    row.setBackground(gd);
+                } else {
+                    GradientDrawable gd = pill(customBgBitmap != null ? withAlpha(baseColor, 228) : baseColor, 18);
+                    if (active) {
+                        gd.setStroke(Math.max(2, dp(1)), p.primary);
+                    } else {
+                        gd.setStroke(1, withAlpha(p.on, 16));
+                    }
+                    row.setBackground(gd);
+                }
+            } else {
+                row.setPadding(dp(10), dp(8), dp(10), dp(8));
+                int baseColor = active ? p.container : p.s2;
+                int cardColor = customBgBitmap != null ? withAlpha(baseColor, 224) : baseColor;
+                row.setBackground(roundedCardRipple(cardColor, withAlpha(p.primary, 68), 20));
+            }
 
+            if (libraryStyleModern) {
+                View indicator = new View(MainActivity.this);
+                indicator.setBackground(pill(active ? p.primary : Color.TRANSPARENT, 99));
+                LinearLayout.LayoutParams indLp = new LinearLayout.LayoutParams(dp(3), dp(active ? 26 : 8));
+                indLp.setMargins(0, 0, dp(8), 0);
+                row.addView(indicator, indLp);
+            }
+
+            int thumbSz = libraryStyleModern ? 54 : 44;
+            final int thumbRad = dp(libraryStyleModern ? 15 : 12);
             FrameLayout thumbBox = new FrameLayout(MainActivity.this);
-            thumbBox.setBackground(pill(p.s3, 12));
+            thumbBox.setBackground(pill(p.s3, libraryStyleModern ? 15 : 12));
+            thumbBox.setOutlineProvider(new ViewOutlineProvider() {
+                @Override
+                public void getOutline(View view, Outline outline) {
+                    outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), thumbRad);
+                }
+            });
             thumbBox.setClipToOutline(true);
             TextView letter = new TextView(MainActivity.this);
             letter.setGravity(Gravity.CENTER);
@@ -5587,29 +5964,47 @@ public class MainActivity extends Activity {
             ImageView iv = new ImageView(MainActivity.this);
             iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
             thumbBox.addView(iv, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-            row.addView(thumbBox, new LinearLayout.LayoutParams(dp(44), dp(44)));
+            row.addView(thumbBox, new LinearLayout.LayoutParams(dp(thumbSz), dp(thumbSz)));
             bindArt(t, iv, letter, false);
 
             LinearLayout texts = new LinearLayout(MainActivity.this);
             texts.setOrientation(LinearLayout.VERTICAL);
-            texts.setPadding(dp(12), 0, dp(8), 0);
+            texts.setPadding(dp(12), 0, dp(10), 0);
             TextView title = new TextView(MainActivity.this);
             title.setText(t.title);
             title.setSingleLine(true);
             title.setEllipsize(TextUtils.TruncateAt.END);
-            title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            title.setTextSize(TypedValue.COMPLEX_UNIT_SP, libraryStyleModern ? 14.5f : 14f);
             title.setTypeface(Typeface.DEFAULT_BOLD);
-            title.setTextColor(p.on);
+            title.setTextColor(active && libraryStyleModern ? p.primary : p.on);
             TextView sub = new TextView(MainActivity.this);
-            sub.setText(t.artist + " · " + fmt(t.durationMs));
+            sub.setText(libraryStyleModern ? t.artist : (t.artist + " · " + fmt(t.durationMs)));
             sub.setSingleLine(true);
             sub.setEllipsize(TextUtils.TruncateAt.END);
-            sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+            sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
             sub.setTextColor(p.muted);
             texts.addView(title);
             texts.addView(sub);
             row.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            return row;
+
+            if (libraryStyleModern) {
+                TextView durBadge = new TextView(MainActivity.this);
+                durBadge.setText(active ? "♫ " + fmt(t.durationMs) : fmt(t.durationMs));
+                durBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+                durBadge.setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+                durBadge.setTextColor(active ? p.onPrimary : p.muted);
+                durBadge.setPadding(dp(10), dp(4), dp(10), dp(4));
+                durBadge.setBackground(pill(active ? p.primary : p.s2, 99));
+                row.addView(durBadge);
+            }
+            row.setClickable(false);
+            row.setFocusable(false);
+            wrapper.setClickable(false);
+            wrapper.setFocusable(false);
+            wrapper.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+            wrapper.addView(row, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            return wrapper;
         }
     }
 
