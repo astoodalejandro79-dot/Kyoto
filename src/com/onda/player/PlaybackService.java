@@ -35,7 +35,7 @@ public class PlaybackService extends Service {
     }
 
     public static volatile ControlListener listener;
-    public static volatile String currentTitle = "Onda";
+    public static volatile String currentTitle = "Kyoto";
     public static volatile String currentArtist = "";
     public static volatile String currentAlbum = "";
     public static volatile String currentMimeType = "audio/mpeg";
@@ -63,7 +63,7 @@ public class PlaybackService extends Service {
         boolean playing,
         Bitmap art
     ) {
-        currentTitle = (title != null && !title.isEmpty()) ? title : "Onda";
+        currentTitle = (title != null && !title.isEmpty()) ? title : "Kyoto";
         currentArtist = artist != null ? artist : "";
         currentAlbum = album != null ? album : "";
         currentMimeType = (mimeType != null && !mimeType.isEmpty()) ? mimeType : "audio/mpeg";
@@ -194,7 +194,7 @@ public class PlaybackService extends Service {
                     "Reproductor multimedia MP3 y MP4",
                     NotificationManager.IMPORTANCE_LOW
                 );
-                ch.setDescription("Controles multimedia nativos de Onda para audio MP3 y video MP4");
+                ch.setDescription("Controles multimedia nativos de Kyoto para audio MP3 y video MP4");
                 ch.setShowBadge(false);
                 ch.enableVibration(false);
                 ch.setSound(null, null);

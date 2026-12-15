@@ -13,7 +13,7 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.INTERNET" />
     <application
-        android:label="Onda"
+        android:label="Kyo"
         android:icon="@mipmap/ic_launcher"
         android:extractNativeLibs="true"
         android:theme="@android:style/Theme.Material.NoActionBar">

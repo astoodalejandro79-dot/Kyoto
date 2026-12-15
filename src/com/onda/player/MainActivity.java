@@ -1318,7 +1318,7 @@ public class MainActivity extends Activity {
         topRow.addView(menuBtnWrap, new LinearLayout.LayoutParams(dp(40), dp(40)));
 
         TextView brandTitle = new TextView(this);
-        brandTitle.setText("Onda");
+        brandTitle.setText("Kyoto");
         brandTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f);
         brandTitle.setTypeface(Typeface.DEFAULT_BOLD);
         brandTitle.setPadding(dp(10), 0, dp(6), 0);
@@ -2164,7 +2164,7 @@ public class MainActivity extends Activity {
         drawerPanel.setPadding(dp(18), dp(26), dp(18), dp(22));
         drawerPanel.setClickable(true);
         TextView drHeader = new TextView(this);
-        drHeader.setText("Onda · Vinyl Edition");
+        drHeader.setText("Kyoto · Vinyl Edition");
         drHeader.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f);
         drHeader.setTypeface(Typeface.DEFAULT_BOLD);
         drawerPanel.addView(drHeader);
@@ -2291,7 +2291,7 @@ public class MainActivity extends Activity {
         splashInner.addView(splashIcon, new LinearLayout.LayoutParams(dp(104), dp(104)));
 
         TextView splashName = new TextView(this);
-        splashName.setText("Onda");
+        splashName.setText("Kyoto");
         splashName.setTextColor(Color.WHITE);
         splashName.setTextSize(TypedValue.COMPLEX_UNIT_SP, 28f);
         splashName.setTypeface(Typeface.DEFAULT_BOLD);
@@ -3204,7 +3204,7 @@ public class MainActivity extends Activity {
             visualizerOn ? tr("Ocultar visualizador", "Hide visualizer") : tr("Mostrar visualizador", "Show visualizer")
         };
         new android.app.AlertDialog.Builder(this)
-            .setTitle(currentTrack != null ? currentTrack.title : "Onda")
+            .setTitle(currentTrack != null ? currentTrack.title : "Kyoto")
             .setItems(opts, (d, which) -> {
                 if (which == 0 && currentTrack != null) {
                     toggleOnlineCoverForTrack(currentTrack);
@@ -5343,7 +5343,7 @@ public class MainActivity extends Activity {
                     if (!ok) {
                         File dir = getExternalFilesDir(Environment.DIRECTORY_MUSIC);
                         if (dir == null) dir = getFilesDir();
-                        File sub = new File(dir, "Onda");
+                        File sub = new File(dir, "Kyoto");
                         if (!sub.exists()) sub.mkdirs();
                         File outFile = new File(sub, fileName);
                         try (FileOutputStream fos = new FileOutputStream(outFile)) {
@@ -5478,7 +5478,7 @@ public class MainActivity extends Activity {
                     this,
                     title == null ? "Video MP4" : title,
                     "Video local",
-                    "Onda MP4",
+                    "Kyoto MP4",
                     "video/mp4",
                     Math.max(0, player.getDuration()),
                     Math.max(0, player.getCurrentPosition()),
@@ -5677,7 +5677,7 @@ public class MainActivity extends Activity {
             extTrack.folderLabel = "Externo";
             extTrack.title = name.replaceFirst("(?i)\\.(mp3|m4a|flac|ogg|wav|aac)$", "");
             extTrack.artist = "Archivo MP3";
-            extTrack.album = "Onda";
+            extTrack.album = "Kyoto";
             extTrack.durationMs = 0L;
             ui.post(() -> playTrack(extTrack, true));
         }

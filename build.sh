@@ -15,7 +15,7 @@ RAW_VER=$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' AndroidManifest.xm
 [ -z "$RAW_VER" ] && RAW_VER="definitive-update"
 VER_SLUG=$(echo "$RAW_VER" | tr '[:upper:] ' '[:lower:]-' | tr -cd 'a-z0-9.-')
 BUILD_DATE=$(date +%Y-%m-%d)
-OUT_APK="$HOME/storage/downloads/onda-${VER_SLUG}-${BUILD_DATE}.apk"
+OUT_APK="$HOME/storage/downloads/kyo-${VER_SLUG}-${BUILD_DATE}.apk"
 
 mkdir -p "lib/$ABI"
 rustc --edition 2021 --crate-type=cdylib \
